@@ -13,7 +13,7 @@ import dev.digi.digix.data.LibraryStore
 import dev.digi.digix.data.NetworkMonitor
 import dev.digi.digix.data.StorageJanitor
 import dev.digi.digix.data.TorrentEngine
-import dev.digi.digix.data.UpdateManager
+import dev.digi.digix.data.UpdateChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,8 +34,12 @@ class DigiXApp : Application(), ImageLoaderFactory {
     /** Live connection profile measured at launch; read by the player/quality picker. */
     lateinit var networkMonitor: NetworkMonitor
         private set
-    /** In-app update channel (GitHub releases + version.json). Read by Settings and UpdateBanner. */
-    lateinit var updateManager: UpdateManager
+
+    /**
+     * Update channel. From build 29 onward it reads the digi-x-tv repo's
+     * version.json (with the GitHub Releases API as a fallback).
+     */
+    lateinit var updateChecker: UpdateChecker
         private set
 
     /** Stream requested from outside (digix:// or a launch intent). */
@@ -49,26 +53,28 @@ class DigiXApp : Application(), ImageLoaderFactory {
         addonStore = AddonStore(this)
         libraryStore = LibraryStore(this)
         networkMonitor = NetworkMonitor(this)
-        updateManager = UpdateManager(this)
 
         // Measure real internet throughput once at launch (and periodically
         // after) so playback picks a bitrate the line can actually sustain.
         // start() launches its own IO coroutine and returns immediately.
         networkMonitor.start()
 
-        // Quietly look for a newer release shortly after launch. UpdateManager
-        // throttles auto-checks (6 h, persisted across launches), ignores
-        // failures silently, and never blocks startup. A manual "Check" in
-        // Settings bypasses the throttle.
-        appScope.launch {
-            delay(3_500)
-            runCatching { updateManager.checkForUpdate() }
-        }
+        // Kick off the digi-x-tv update check in the background. It notifies the
+        // user once a day at most and never blocks startup.
+        getSharedPreferences("update_prefs", MODE_PRIVATE)
+            .edit()
+            .putInt("installed_version_code", BuildConfig.VERSION_CODE)
+            .apply()
+        updateChecker = UpdateChecker(this)
 
         // First sweep after start: clears residue from the previous session, then
         // settles into a slow periodic pass so a long binge never fills the box.
+        // Runs almost immediately because the leftover self-update installers are
+        // a correctness problem, not just wasted space: a stale APK is what the
+        // installer used to pick up, which produced a downgrade and the system's
+        // "package appears to be invalid" dialog.
         appScope.launch {
-            delay(4_000)
+            delay(1_200)
             StorageJanitor.sweep(this@DigiXApp)
         }
         appScope.launch {

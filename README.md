@@ -21,6 +21,13 @@ GET  {addon}/stream/{type}/{id}.json            -> { "streams": [...] }
 GET  {addon}/subtitles/{type}/{id}.json         -> { "subtitles": [...] }
 ```
 
+**v2.1.0 features:**
+- Native Android TV UI with Jetpack Compose for TV
+- Built-in libtorrent engine for `infoHash` streaming
+- Full LAN casting (active subnet scan + Cast setup scan + mDNS/NSD + HTTP endpoints)
+- Phone/tablet compatibility (auto-rotates)
+- Compact two-row player deck (~15% of frame)
+
 `extra` is a URL-encoded path segment, not a query string: `search=foo&skip=10`.
 
 Catalogs and metadata come from whatever addons the user installs. Streams are
@@ -119,6 +126,147 @@ PowerShell prints a misleading `Exit code: 1` even on success. Trust the
 
 ---
 
+## Automatic updates
+
+Build 29 and later read `version.json` from the **digi-x-tv** repo once per day
+on launch (via the GitHub contents API — `raw.githubusercontent.com` caches for
+minutes and ignores query-string cache busting) and compare `versionCode` with
+the version actually installed, read from `PackageManager`. When a newer version
+exists the app posts a notification with a **Download** action.
+
+There is also a **manual path**: *Settings → Check for updates*. It states the
+current status ("You are on the latest version", "Version X is available") and
+the button switches between **Check now** and **Update now**, which opens
+`DownloadUpdateActivity` and hands the APK to the system installer.
+
+The manual button always bypasses the once-a-day gate, so a freshly pushed
+`version.json` is visible on the next tap. Notifications additionally require the
+Android 13+ `POST_NOTIFICATIONS` runtime grant, which the app requests on first
+launch; if it is denied, the Settings row is still authoritative.
+
+**The repository must be public**, or the app gets 404 and never sees an update.
+
+To publish an update (from build 29 onward):
+
+1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`, build the
+   signed release APK.
+2. Create a GitHub release tagged `v<versionName>-b<versionCode>` and attach the
+   APK asset (e.g. `DigiX-TV-v2.3.0-b29.apk`).
+3. Edit `version.json` at the repo root so `versionCode`, `versionName`,
+   `apkUrl` and `notes` match, and push it to `main`.
+4. Installed builds see it on the next launch or manual check.
+
+Android forbids silent self-updates, so the final step is always the system's own
+"update this app?" prompt. The APK must also be signed with the same key as the
+installed build, and users must allow "install unknown apps" for Digi X TV.
+
+**Bridge release / migration (build 29).** Build 28 and earlier still read
+`update.json` from `xflix-tv/main`, so build 29 is announced there once. It is
+the last build on that channel; from build 29 onward the app reads
+`digi-x-tv/main/version.json`. Build 28 was debug-signed with an old key and
+build 29 uses the stable release key, so existing devices must uninstall build
+28 once and install build 29. Every later update signed with the release key
+installs in place.
+
+### Why an update could "do nothing"
+
+`DownloadManager` never overwrites an existing destination — it saves alongside it
+as `name-1.apk`, `name-2.apk`, and so on. The old code always installed the
+hard-coded `DigiX-TV-update.apk`, so a second update reinstalled the *first*
+download and the app stayed on the old build no matter how many times you tapped.
+
+`DownloadUpdateActivity` now:
+
+- names each download `DigiX-TV-update-<versionCode>.apk`, so builds cannot collide;
+- deletes leftover `DigiX-TV-update*.apk` files before downloading;
+- installs the file path returned by `DownloadManager` (`COLUMN_LOCAL_URI`) instead
+  of assuming a name;
+- reads the downloaded APK with `getPackageArchiveInfo` and refuses to install it
+  unless its `versionCode` matches the one advertised in `version.json` (build 29+), deleting
+  the file and reporting "Downloaded build N instead of M" if it does not.
+
+That last check turns a silent no-op into a visible error, which is what would
+have caught the original bug instead of leaving you on the old version.
+
+`StorageJanitor` also removes `DigiX-TV-update*.apk` files older than ten minutes
+from the app's Downloads folder on every start and in the periodic sweep. Older
+builds left one ~46 MB installer per update — six of them on the dev TV — and the
+oldest was a build several versions behind, which is what the installer picked up
+and why Android reported a downgrade as an invalid package.
+
+### What casting does and does not do
+
+Two protocols are supported, and the picker marks which one each device uses.
+
+**Discovery does not depend on mDNS.** This is the fix for "the phone can't see
+any TV". mDNS is the documented mechanism, but it is also the least reliable
+part of Android networking: many access points filter multicast, some Wi-Fi
+drivers disable it in power save, and `NsdManager` is missing or broken on a
+fair number of phones. Discovery therefore runs three probes concurrently:
+
+| Path | Port | Endpoint | Catches |
+|---|---|---|---|
+| Digi X TV scan | 47823 | `GET /health` | our own receiver, by address |
+| Cast setup scan | 8008 | `GET /setup/eureka_info` | every Chromecast / Cast TV, by address |
+| mDNS / NSD | — | `_digixtv._tcp.`, `_googlecast._tcp.` | cross-subnet, and device display names |
+
+The two address scans are what make it behave like any other casting app: they
+need no multicast at all, so a phone whose mDNS is dead still sees the TV. The
+Cast probe gets its own 1.2 s budget rather than the 400 ms used for `/health`,
+because a Cast receiver's embedded web server answers slower and the tighter
+window was making real TVs intermittently absent.
+
+**Digi X TV** (`_digixtv._tcp.`, port 47823) — the phone sends a stream
+*descriptor*; the TV resolves it itself through its own torrent engine, so
+playback continues after the phone leaves the room or locks.
+
+**Chromecast / Google Cast** (`_googlecast._tcp.`, port 8009) — implemented
+natively in `ChromecastClient`, with no Play Services dependency and no
+registered receiver app ID. It speaks Cast v2 over TLS: a 4-byte length-prefixed
+`CastMessage` protobuf, `LAUNCH` of Google's Default Media Receiver (`CC1AD845`),
+then `LOAD` on the returned `transportId`. Verified against real hardware.
+
+A Chromecast is a *dumb player*: it fetches the media URL itself and can only
+decode MP4 and WebM (no Matroska, which is most torrent releases). Two
+consequences, both surfaced in the UI rather than failing silently:
+
+- A source with no direct `url` (pure torrent) is rejected with an explanation.
+- An `.mkv`/`.avi`/`.wmv`/`.flv` URL is rejected before the connection opens,
+  because the receiver would otherwise sit on a black screen.
+
+`play()` waits for the receiver's verdict and treats `LOAD_FAILED` or an `IDLE`
+state with an `idleReason` as failure. A well-formed `LOAD` is always *accepted*
+by the device before it discovers it cannot play the media, so returning on send
+would have reported broken casts as successful.
+
+**AirPlay is not supported.** There is no public sender protocol or SDK.
+
+### Why the Play button did nothing on a phone
+
+Two independent faults stacked up, and either one alone produced the same
+symptom.
+
+**Wrong button type.** Play, "More Info" and "My List" were
+`androidx.tv.material3.Button`, and the stream rows were `androidx.tv.material3.Card`.
+Those components activate from a D-pad `KEYCODE_DPAD_CENTER` key event; they have
+no `clickable` touch handling of their own. On a phone the button rendered
+correctly and highlighted on press, but the tap went nowhere. They now all use
+`ActionPill` (a `Box` with `clickable`), which handles touch *and* still responds
+to the D-pad centre key when focused, so TV behaviour is preserved rather than
+traded away.
+
+**Clipped hit box.** The hero was `Box(height = backdropHeight)` inside a
+`LazyColumn` item. Inside a lazy item the incoming max height is infinite, so
+`maxHeight * 0.5f` was `Infinity` and `coerceIn` pinned it to the 420dp ceiling
+on every device. The title, wrapped chips, four-line synopsis and the action row
+are taller than that in portrait, and the row is `align(BottomStart)`, so it grew
+*upward out of* the Box. A parent does not hit-test children drawn outside its
+bounds — the button was visible and unclickable. The hero now uses
+`heightIn(min = …)`, sized from the configuration's screen height instead of the
+infinite parent, so it grows to fit its content.
+
+---
+
 ## Layout reference
 
 The UI was measured against a leanback reference build for spacing and palette
@@ -136,18 +284,16 @@ vary widely in reported density.
 
 ---
 
-## Updates
-
-Builds from v2.2.0 onward check the repo's `version.json` (with GitHub Releases
-as a fallback) at launch and in **Settings → App Updates**, then download the
-release APK and hand it to Android's package installer. The release key lives in
-the untracked `keystore.properties`/`keys/digix-release.keystore`; keep it, or
-future updates will not be installable over the current build. Builds signed
-with a different key (including the old 2.1.0 debug APK) need a one-time
-uninstall; the updater detects the mismatch and points at the release page.
-
 ## Requirements
 
-- Android TV / Google TV, API 24+
+- Android TV / Google TV / Phones / Tablets, API 24+
 - `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`
 - No Google account, no network login
+- WiFi connection required for casting
+- Phone and TV must be on the same network. The phone finds TVs three ways at
+  once: a direct scan of the local /24 on the cast port (`GET /health`, results
+  in ~2 s), a direct scan of the same /24 on **port 8008** (`GET
+  /setup/eureka_info`, which every Google Cast device serves), and mDNS/NSD,
+  which also covers the case where the TV sits on a different subnet and the
+  router lets multicast through. Manual address entry remains the fallback for
+  isolated guest networks, and now recognises both Digi X TVs and Cast devices.

@@ -59,7 +59,6 @@ import dev.digi.digix.DigiXApp
 import dev.digi.digix.cast.CastController
 import dev.digi.digix.data.Stream
 import dev.digi.digix.ui.cast.CastSheet
-import dev.digi.digix.ui.components.UpdateBanner
 import dev.digi.digix.ui.player.PlayerScreen
 import dev.digi.digix.ui.screens.AddonsScreen
 import dev.digi.digix.ui.screens.DetailScreen
@@ -464,11 +463,6 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         ) {
             // Space owned by the floating chrome above us.
             Spacer(Modifier.height(headerHeight))
-
-            // Self-contained update strip: renders nothing unless a newer
-            // release is available (or its download/install is in progress),
-            // so it adds zero height in the normal case.
-            UpdateBanner()
 
             // ============ CONTENT AREA (edge-to-edge; screens own their padding) ============
             Box(Modifier.weight(1f)) {

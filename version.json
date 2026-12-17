@@ -1,8 +1,8 @@
 {
-  "versionName": "2.2.0",
-  "versionCode": 10,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.2.0-b10/DigiX-TV-v2.2.0-b10.apk",
-  "sha256": "c6b16cc6ead433d3cd0dfa49fddac6457b7af1db41784998ea8be356ceaaac4b",
-  "sizeBytes": 39201674,
-  "notes": "Audio selection, speed-aware Auto quality, fewer stream switches, date-sorted Recently Added dashboard, in-app updates."
+  "versionName": "2.3.0",
+  "versionCode": 29,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.0-b29/DigiX-TV-v2.3.0-b29.apk",
+  "sha256": "3f21b6cc15af54877041335cb3300f00bf5554a0b0f596c00b4136048f3802ef",
+  "sizeBytes": 39228326,
+  "notes": "Audio track selection fixed, Auto quality follows measured internet speed, no more stream hopping, date-sorted Recently Added dashboard. Build 29 is the bridge to the digi-x-tv update channel."
 }

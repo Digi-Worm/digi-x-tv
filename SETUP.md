@@ -3,7 +3,7 @@
 This is the loop to use every session: pull, build, test on the TV, archive the
 APK, push. Nothing here needs the old local machine state.
 
-Repository: `https://github.com/Digi-Worm/digi-x-tv` (private)
+Repository: `https://github.com/Digi-Worm/xflix-tv.git` (public)
 
 ---
 
@@ -71,10 +71,12 @@ installer. Android only replaces an installed app with an APK signed by the
    Without `keystore.properties` the release build falls back to the local debug
    key (fine for testing, not for publishing).
 
-> **One-time migration:** the old v2.1.0 APK (build 9) was signed with a
-> different debug key. Android cannot install the v2.2.0 release over it. The
-> updater detects the signature mismatch and opens the release page; uninstall
-> the old app once, install v2.2.0, and every later update works in-app.
+> **One-time migration (build 28 → build 29):** all deployed devices up to
+> build 28 were signed with the old Windows Android debug key. Build 29 uses the
+> stable release key above, so Android cannot install it over build 28. Build 29
+> is announced through the old `xflix-tv/main/update.json` channel one last time;
+> uninstall the old app once, install build 29, and every later update is
+> delivered automatically from `digi-x-tv/main/version.json`.
 
 ---
 
@@ -92,11 +94,10 @@ adb -s 192.168.1.111:5555 install -r app\build\outputs\apk\debug\app-debug.apk
 adb -s 192.168.1.111:5555 shell am start -n dev.digi.digix/.MainActivity
 ```
 
-If the installed build was signed with a different key (e.g. the old v2.1.0
-debug APK), `install -r` fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. That
-is expected once; uninstall first (`adb uninstall dev.digi.digix`), then install
-the new release. Every later update signed with the same release key installs
-in place.
+If the installed build was signed with a different key (build 28 and older),
+`install -r` fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. That is expected
+once; uninstall first (`adb uninstall dev.digi.digix`), then install the new
+release. Every later update signed with the same release key installs in place.
 
 Package id: `dev.digi.digix`
 
@@ -143,14 +144,14 @@ Publishing an in-app update is three steps:
 
 1. Build the signed release APK and compute its SHA-256 + byte size.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` (e.g.
-   `v2.2.0-b10`) with the asset `DigiX-TV-v2.2.0-b10.apk`.
+   `v2.3.0-b29`) with the asset `DigiX-TV-v2.3.0-b29.apk`.
 3. Commit `version.json` at the repo root and push to `main`:
 
    ```json
    {
-     "versionName": "2.2.0",
-     "versionCode": 10,
-     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.2.0-b10/DigiX-TV-v2.2.0-b10.apk",
+     "versionName": "2.3.0",
+     "versionCode": 29,
+     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.0-b29/DigiX-TV-v2.3.0-b29.apk",
      "sha256": "<64 hex chars>",
      "sizeBytes": 12345678,
      "notes": "Short user-facing release notes"
@@ -161,6 +162,11 @@ Installed apps read `version.json` from `main` at launch and compare
 `versionCode` with `BuildConfig.VERSION_CODE`; the GitHub Releases API is the
 fallback. Never publish an APK signed with a different key.
 
+**One-time bridge for build 28 devices:** build 29 is also uploaded to the old
+`xflix-tv` repo (`release/DigiX-TV-v2.3.0-b29.apk`) and its `update.json` is set
+to versionCode 29. Build 28 downloads it from there, then build 29 checks
+`digi-x-tv` from then on. Future releases do not touch `xflix-tv`.
+
 ---
 
 ## 5. Bump the version
@@ -168,12 +174,12 @@ fallback. Never publish an APK signed with a different key.
 Edit `app/build.gradle.kts`:
 
 ```kotlin
-versionCode = 10         // always +1
-versionName = "2.2.0"    // semantic
+versionCode = 30         // always +1
+versionName = "2.3.1"    // semantic
 ```
 
 `versionCode` must strictly increase or the TV will refuse the downgrade/upgrade
-depending on direction. The current release is **2.2.0 / build 10**; update
+depending on direction. The current release is **2.3.0 / build 29**; update
 `version.json` to match the new tag and APK in the same commit.
 
 ---
@@ -182,7 +188,7 @@ depending on direction. The current release is **2.2.0 / build 10**; update
 
 ```
 git add -A
-git commit -m "Digi X TV v2.2.0 (versionCode 10): <what changed>"
+git commit -m "Digi X TV v2.3.0 (versionCode 29): <what changed>"
 git push origin main
 ```
 
@@ -197,15 +203,16 @@ more than on the prose.
 Tracked:
 
 ```
-app/src/main/java/dev/digi/digix/**   19 Kotlin files
-app/src/main/res/**                        icons, theme, strings
+app/src/main/java/dev/digi/digix/**       Kotlin sources (player, cast, updater, data)
+app/src/main/res/**                        icons, theme, strings, update_paths
+app/src/test/**                            JVM tests for audio/network/date logic
 app/src/main/AndroidManifest.xml
 app/build.gradle.kts
 build.gradle.kts, settings.gradle.kts, gradle.properties
 gradle/wrapper/**                          wrapper jar + properties
 gradlew.bat
-backup-apk.ps1
-release/DigiX-TV-v<ver>-b<code>.apk        the current tested build
+backup-apk.ps1, serve-apk.js
+version.json                               update manifest read by build 29+
 README.md, SETUP.md, .gitignore
 ```
 

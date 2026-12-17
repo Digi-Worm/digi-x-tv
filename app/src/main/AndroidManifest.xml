@@ -5,12 +5,6 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!--
-        In-app updates: UpdateManager downloads the new release APK and hands it
-        to Android's package installer. On Android 8+ the user must also allow
-        "install unknown apps" for Digi X TV; the app opens that screen for them.
-    -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- libtorrent needs the local network for peer connections -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
@@ -23,6 +17,8 @@
     -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" tools:targetApi="37" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -75,26 +71,26 @@
             android:name="android.app.default_searchable"
             android:value="dev.digi.digix.MainActivity" />
 
-        <!--
-            Serves cacheDir/updates/update.apk to the system package installer as
-            a content:// URI (file:// URIs are rejected on Android 7+). The
-            authority is dev.digi.digix.fileprovider and must stay in sync with
-            UpdateManager (${context.packageName}.fileprovider). No other
-            provider exists in this manifest, so there is no authority clash.
-        -->
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
-
         <meta-data
             android:name="android.app.lib_name"
             tools:replace="android:value"
             android:value="" />
+
+        <!-- Download Update Activity -->
+        <activity
+            android:name=".ui.DownloadUpdateActivity"
+            android:exported="false"
+            android:theme="@style/Theme.DigiXTV" />
+
+        <!-- Supplies a content:// URI so the system installer can read the APK -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
     </application>
 </manifest>

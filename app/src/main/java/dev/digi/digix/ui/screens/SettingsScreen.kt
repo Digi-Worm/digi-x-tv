@@ -45,10 +45,9 @@ fun SettingsScreen(
     var busy by remember { mutableStateOf(false) }
     var lastClean by remember { mutableStateOf<String?>(null) }
 
-    // In-app update channel. Read-only here beyond calling the manager, which
-    // does all network/disk work off the main thread and publishes progress.
-    val updateManager = DigiXApp.instance.updateManager
-    val updateState by updateManager.state.collectAsState()
+    val checker = remember { DigiXApp.instance.updateChecker }
+    val updateState by checker.state.collectAsState()
+    val available by checker.available.collectAsState()
 
     fun refresh() {
         scope.launch {
@@ -106,59 +105,61 @@ fun SettingsScreen(
         }
 
         SettingLine("App Name", "Digi X TV")
-        SettingLine("Version", "${dev.digi.digix.BuildConfig.VERSION_NAME} (TV / Mobile)")
-        val updateRow = when (val s = updateState) {
-            is UpdateState.Available -> UpdateRow(
-                title = "App Updates",
-                value = "v${s.info.versionName} (build ${s.info.versionCode}) is available" +
-                    s.info.notes.takeIf { it.isNotBlank() }?.lineSequence()?.firstOrNull()?.let { " · $it" }.orEmpty(),
-                action = "Update",
-                enabled = true,
-                onClick = { updateManager.downloadAndInstall(s.info) },
-            )
-            is UpdateState.Checking -> UpdateRow(
-                title = "App Updates",
-                value = "Checking GitHub for a newer build…",
-                action = "Checking…",
-                enabled = false,
-                onClick = {},
-            )
-            is UpdateState.Downloading -> UpdateRow(
-                title = "App Updates",
-                value = "Downloading update" + (s.info?.let { " v${it.versionName}" } ?: "") +
-                    if (s.progress >= 0f) " · ${(s.progress * 100f).toInt().coerceIn(0, 100)}%" else "…",
-                action = "Downloading…",
-                enabled = false,
-                onClick = {},
-            )
-            is UpdateState.ReadyToInstall -> UpdateRow(
-                title = "App Updates",
-                value = "v${s.info?.versionName ?: "New build"} downloaded — tap Install to open the package installer",
-                action = "Install",
-                enabled = true,
-                onClick = { updateManager.installReady() },
-            )
-            is UpdateState.Failed -> UpdateRow(
-                title = "App Updates",
-                value = s.message,
-                action = if (s.signingConflict) "Open release" else "Retry",
-                enabled = true,
-                onClick = { updateManager.retry() },
-            )
-            UpdateState.Idle -> UpdateRow(
-                title = "App Updates",
-                value = "Up to date · Build ${dev.digi.digix.BuildConfig.VERSION_CODE} · auto-checks at launch",
-                action = "Check",
-                enabled = true,
-                onClick = { updateManager.checkForUpdate(force = true) },
-            )
+        // Show the exact build. versionName now encodes it (e.g. 2.2.0-b21) and
+        // the raw versionCode is included so two builds can always be told apart,
+        // which is what "is my TV actually updated?" depends on.
+        SettingLine(
+            "Version",
+            "${dev.digi.digix.BuildConfig.VERSION_NAME} " +
+                "(build ${dev.digi.digix.BuildConfig.VERSION_CODE} · TV / Mobile)"
+        )
+
+        // Manual update check. Automatic checks run at most once a day, so this is
+        // the path a user takes when they know a release just shipped.
+        //
+        // Copy is deliberately generic: it states the verdict, not the transport.
+        // The old "Could not reach GitHub" wording was both unhelpful and often
+        // wrong - the failure was a main-thread network call, not a dead network.
+        val updateValue = when (updateState) {
+            is UpdateState.Checking -> "Checking for a new version…"
+            is UpdateState.Available -> {
+                // Name the build you are moving to. "A new version" alone left no
+                // way to tell what would actually be installed.
+                val target = available?.versionCode ?: 0
+                val name = available?.tagName?.takeIf { it.isNotBlank() }
+                buildString {
+                    append("Version ")
+                    append(name ?: "newer")
+                    if (target > 0) {
+                        append(" (build ")
+                        append(target)
+                        append(")")
+                    }
+                    append(" is available. Tap to download and install.")
+                }
+            }
+            is UpdateState.UpToDate ->
+                "You have the latest version (build ${dev.digi.digix.BuildConfig.VERSION_CODE})."
+            is UpdateState.Failed ->
+                "Couldn't check for updates right now. Tap to try again."
+            is UpdateState.Idle -> "Tap to check for a new version."
         }
         ActionLine(
-            title = updateRow.title,
-            value = updateRow.value,
-            action = updateRow.action,
-            enabled = updateRow.enabled,
-            onClick = updateRow.onClick,
+            title = "Check for updates",
+            value = updateValue,
+            action = when (updateState) {
+                is UpdateState.Checking -> "Checking…"
+                is UpdateState.Available -> "Update now"
+                else -> "Check now"
+            },
+            enabled = updateState !is UpdateState.Checking,
+            onClick = {
+                if (updateState is UpdateState.Available) {
+                    checker.openDownloadActivity()
+                } else {
+                    scope.launch { checker.checkNow() }
+                }
+            },
         )
         SettingLine("UI Theme", "Cinema Dark (4K HDR)")
         SettingLine("Addons & Catalogs", "Managed dynamically via Addons tab")
@@ -198,14 +199,6 @@ fun SettingsScreen(
         }
     }
 }
-
-private data class UpdateRow(
-    val title: String,
-    val value: String,
-    val action: String,
-    val enabled: Boolean,
-    val onClick: () -> Unit,
-)
 
 @Composable
 private fun SettingLine(title: String, value: String) {
