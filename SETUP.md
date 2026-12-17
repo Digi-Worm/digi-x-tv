@@ -43,6 +43,39 @@ cd digi-x-tv
 - `--offline` works after the first build has populated the Gradle cache.
   Drop it on a fresh machine so dependencies can download.
 
+### Release signing (required for in-app updates)
+
+The app's update channel downloads a release APK and hands it to Android's
+installer. Android only replaces an installed app with an APK signed by the
+**same key**, so published builds must use one stable release key.
+
+1. Create or restore `keystore.properties` at the repo root (gitignored):
+
+   ```
+   storeFile=C:\keys\digix-release.keystore
+   storePassword=<password>
+   keyAlias=digix
+   keyPassword=<password>
+   ```
+
+2. Keep the `.keystore` and `keystore.properties` somewhere safe (password
+   manager / private backup). They are never committed. Future releases must be
+   signed with the same key or the in-app updater will refuse to install them.
+3. Build the signed release APK:
+
+   ```
+   .\gradlew.bat :app:assembleRelease --offline
+   ```
+
+   Output: `app/build/outputs/apk/release/app-release.apk`.
+   Without `keystore.properties` the release build falls back to the local debug
+   key (fine for testing, not for publishing).
+
+> **One-time migration:** the old v2.1.0 APK (build 9) was signed with a
+> different debug key. Android cannot install the v2.2.0 release over it. The
+> updater detects the signature mismatch and opens the release page; uninstall
+> the old app once, install v2.2.0, and every later update works in-app.
+
 ---
 
 ## 3. Install on the TV
@@ -52,9 +85,18 @@ options).
 
 ```
 adb connect 192.168.1.111:5555
+:: release build (signed; this is what gets published)
+adb -s 192.168.1.111:5555 install -r app\build\outputs\apk\release\app-release.apk
+:: or the debug build for local testing
 adb -s 192.168.1.111:5555 install -r app\build\outputs\apk\debug\app-debug.apk
 adb -s 192.168.1.111:5555 shell am start -n dev.digi.digix/.MainActivity
 ```
+
+If the installed build was signed with a different key (e.g. the old v2.1.0
+debug APK), `install -r` fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. That
+is expected once; uninstall first (`adb uninstall dev.digi.digix`), then install
+the new release. Every later update signed with the same release key installs
+in place.
 
 Package id: `dev.digi.digix`
 
@@ -89,25 +131,35 @@ Package id: `dev.digi.digix`
 
 ---
 
-## 4. Archive the tested build
+## 4. Archive and publish the tested build
 
-Only archive a build you have actually verified on the TV.
+Only publish a build you have actually verified. Build the signed release APK
+(`:app:assembleRelease`), then copy/rename it to
+`backups\apk\DigiX-TV-v<versionName>-b<versionCode>.apk` and attach that exact
+file to the GitHub release. `release/` and `backups/` are gitignored: binaries
+belong to the GitHub release, not to the git history.
 
-```
-.\backup-apk.ps1
-```
+Publishing an in-app update is three steps:
 
-This copies the debug APK to `backups\apk\DigiX-TV-v<name>-b<code>.apk` and keeps
-only the four newest, so a stale build can never be reinstalled by accident.
+1. Build the signed release APK and compute its SHA-256 + byte size.
+2. Create a GitHub release tagged `v<versionName>-b<versionCode>` (e.g.
+   `v2.2.0-b10`) with the asset `DigiX-TV-v2.2.0-b10.apk`.
+3. Commit `version.json` at the repo root and push to `main`:
 
-Then publish it into the repo (one APK only, always the current tested one):
+   ```json
+   {
+     "versionName": "2.2.0",
+     "versionCode": 10,
+     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.2.0-b10/DigiX-TV-v2.2.0-b10.apk",
+     "sha256": "<64 hex chars>",
+     "sizeBytes": 12345678,
+     "notes": "Short user-facing release notes"
+   }
+   ```
 
-```
-copy /Y backups\apk\DigiX-TV-v1.5.1-b7.apk release\
-```
-
-`release/*.apk` is the single exception to the `*.apk` ignore rule. Delete the
-previous APK from `release/` in the same commit so the folder never accumulates.
+Installed apps read `version.json` from `main` at launch and compare
+`versionCode` with `BuildConfig.VERSION_CODE`; the GitHub Releases API is the
+fallback. Never publish an APK signed with a different key.
 
 ---
 
@@ -116,12 +168,13 @@ previous APK from `release/` in the same commit so the folder never accumulates.
 Edit `app/build.gradle.kts`:
 
 ```kotlin
-versionCode = 8          // always +1
-versionName = "1.5.2"    // semantic
+versionCode = 10         // always +1
+versionName = "2.2.0"    // semantic
 ```
 
 `versionCode` must strictly increase or the TV will refuse the downgrade/upgrade
-depending on direction.
+depending on direction. The current release is **2.2.0 / build 10**; update
+`version.json` to match the new tag and APK in the same commit.
 
 ---
 
@@ -129,7 +182,7 @@ depending on direction.
 
 ```
 git add -A
-git commit -m "Digi X TV v1.5.2 (versionCode 8): <what changed>"
+git commit -m "Digi X TV v2.2.0 (versionCode 10): <what changed>"
 git push origin main
 ```
 

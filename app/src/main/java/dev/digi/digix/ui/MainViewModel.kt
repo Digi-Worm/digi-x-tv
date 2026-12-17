@@ -16,9 +16,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.Calendar
 
 /**
  * How many catalog pages the shelves at the top of the page pull.
@@ -46,11 +49,18 @@ private const val CINEMETA_PAGE_SIZE = 50
  */
 private const val MAX_CONCURRENT_CATALOG_FETCHES = 4
 
-/** Shelves re-fetched by [MainViewModel.refreshHomeInBackground] each cycle. */
-private const val BACKGROUND_REFRESH_ROWS = 4
+/**
+ * Cadence the UI should drive the background refresh loop at.
+ *
+ * Every cycle now refreshes all shelves (new releases, every language/genre
+ * category and addon catalog), not just the four top rows. Five minutes keeps
+ * newly added titles visible during a long viewing session without hammering
+ * the addons.
+ */
+const val HOME_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
 
-/** Cadence the UI should drive the background refresh loop at. */
-const val HOME_REFRESH_INTERVAL_MS = 10 * 60 * 1000L
+/** Minimum gap between foreground/return-to-home freshness checks. */
+private const val HOME_STALE_AFTER_MS = 2 * 60 * 1000L
 
 private const val TMDB_MANIFEST = "https://tmdb.elfhosted.com/manifest.json"
 private const val CINEMETA_MANIFEST = "https://v3-cinemeta.strem.io/manifest.json"
@@ -73,6 +83,8 @@ private data class RowSpec(
     val pages: Int = SECONDARY_PAGES,
     val pageSize: Int = TMDB_PAGE_SIZE,
     val priority: Int = 2,
+    /** Sort the fetched shelf by actual release date, newest first. */
+    val sortByDate: Boolean = false,
 )
 
 /** One entry of the rotating discovery pool. */
@@ -294,6 +306,13 @@ class MainViewModel : ViewModel() {
     /** The shelves currently on screen, kept so a background refresh can re-fetch in place. */
     private var homeSpecs: List<RowSpec> = emptyList()
 
+    /** Serialises full loads and background refresh cycles so they cannot interleave. */
+    private val homeLock = Mutex()
+
+    /** Epoch millis of the last full load or background cycle start. */
+    @Volatile
+    private var lastHomeRefreshAt: Long = 0L
+
     init {
         viewModelScope.launch {
             addonStore.installed().collect { _installed.value = it }
@@ -352,29 +371,55 @@ class MainViewModel : ViewModel() {
     fun refreshHome() = viewModelScope.launch { loadHome() }
 
     /**
-     * Cheap periodic refresh the UI can drive from a `LaunchedEffect`.
+     * Refresh all shelves in the background, merging each row in place.
      *
-     * Only the few shelves above the fold are re-fetched (they are what a
-     * viewer actually looks at every session), plus one rotating discovery
-     * shelf so the page visibly changes. Results are merged in place, so the
-     * screen never blanks out while the network is working.
+     * Every cycle re-fetches the "Recently Added" rows, all language/genre
+     * categories, the year rails and addon catalogs — the previous version only
+     * touched four priority shelves, so new releases and category rows stayed
+     * frozen at whatever the app saw on launch. Existing items remain on screen
+     * until their replacement lands, and a transient empty response keeps the
+     * old items instead of deleting the shelf.
      */
     fun refreshHomeInBackground() = viewModelScope.launch {
+        homeLock.withLock { refreshBackgroundLocked() }
+    }
+
+    /**
+     * Refresh only if the page is older than [maxAgeMs]. Used by the shell on
+     * app resume and when returning to Home from Detail/playback. The throttle
+     * is checked inside the lock so a burst of triggers cannot stack refreshes.
+     */
+    fun refreshHomeIfStale(maxAgeMs: Long = HOME_STALE_AFTER_MS) = viewModelScope.launch {
+        homeLock.withLock {
+            val age = System.currentTimeMillis() - lastHomeRefreshAt
+            if (lastHomeRefreshAt > 0L && age in 0 until maxAgeMs) return@withLock
+            refreshBackgroundLocked()
+        }
+    }
+
+    /** Must be called with [homeLock] held. */
+    private suspend fun refreshBackgroundLocked() {
         val current = _home.value
-        if (current.loading) return@launch
+        if (current.loading) return
         if (current.rows.isEmpty()) {
             // Nothing survived the initial load; a background merge has nothing
             // to merge into, so do a real (but still non-blocking) reload.
-            loadHome()
-            return@launch
+            loadHomeLocked()
+            return
         }
+        lastHomeRefreshAt = System.currentTimeMillis()
         refreshCycle++
         cycleSpotlights()
-        refreshPriorityRows()
+        refreshAllRows()
+        lastHomeRefreshAt = System.currentTimeMillis()
     }
 
-    private suspend fun loadHome() {
+    private suspend fun loadHome() = homeLock.withLock { loadHomeLocked() }
+
+    /** Must be called with [homeLock] held. */
+    private suspend fun loadHomeLocked() {
         _home.value = _home.value.copy(loading = true, error = null)
+        lastHomeRefreshAt = System.currentTimeMillis()
         val addons = addonStore.snapshot()
         val continueWatching = libraryStore.library().firstOrNull().orEmpty()
 
@@ -392,6 +437,7 @@ class MainViewModel : ViewModel() {
         )
 
         loadRows(specs)
+        lastHomeRefreshAt = System.currentTimeMillis()
     }
 
     /**
@@ -438,7 +484,10 @@ class MainViewModel : ViewModel() {
             if (collected.size >= MAX_ROW_ITEMS) break
         }
 
-        return collected.map { it.copy(sourceAddon = spec.addonUrl, sourceType = spec.type) }
+        val mapped = collected.map { it.copy(sourceAddon = spec.addonUrl, sourceType = spec.type) }
+        // "Recently Added" shelves must be ordered by real release date, not
+        // by whatever order the addon happened to return (popularity/upcoming).
+        return if (spec.sortByDate) mapped.sortByReleaseDateDesc() else mapped
     }
 
     /**
@@ -449,8 +498,15 @@ class MainViewModel : ViewModel() {
      *
      * @param allowInsert re-attach a shelf that was dropped for being empty —
      *   a rotating shelf may simply have had a bad cycle and deserves to return.
+     * @param dropEmpty when false (background refresh), an empty response keeps
+     *   the existing items instead of deleting the shelf on a transient failure.
      */
-    private fun publishRow(spec: RowSpec, items: List<Meta>, allowInsert: Boolean = false) {
+    private fun publishRow(
+        spec: RowSpec,
+        items: List<Meta>,
+        allowInsert: Boolean = false,
+        dropEmpty: Boolean = true,
+    ) {
         _home.update { state ->
             val index = state.rows.indexOfFirst { it.slot == spec.slot }
 
@@ -481,9 +537,12 @@ class MainViewModel : ViewModel() {
                 index < 0 -> state
 
                 items.isEmpty() -> {
-                    // An empty shelf is worse than no shelf: drop it rather than
-                    // leave a blank strip of whitespace in the page.
-                    state.copy(rows = state.rows.filterIndexed { i, _ -> i != index })
+                    // An empty shelf is worse than no shelf on the initial load:
+                    // drop it rather than leave a blank strip. During background
+                    // refresh keep the old items so one failed request cannot
+                    // make a whole category vanish.
+                    if (!dropEmpty) state
+                    else state.copy(rows = state.rows.filterIndexed { i, _ -> i != index })
                 }
 
                 else -> state.copy(
@@ -520,29 +579,28 @@ class MainViewModel : ViewModel() {
     }
 
     /**
-     * Re-fetch the highest-priority shelves and merge the results into the
-     * page as each one lands. Nothing is cleared first, so the viewer keeps
-     * watching a stable page while the network works behind it.
+     * Re-fetch every shelf and merge the results into the page as each one
+     * lands. All categories are included (not just the old priority-1 subset),
+     * so newly added movies/series show up everywhere without an app restart.
+     * Nothing is cleared first, so the viewer keeps watching a stable page
+     * while the network works behind it.
+     *
+     * Must be called with [homeLock] held.
      */
-    private suspend fun refreshPriorityRows() = coroutineScope {
-        val rotated = setOf(SLOT_SPOTLIGHT_GENRE, SLOT_SPOTLIGHT_LANGUAGE)
-
-        // The two rotating shelves must always be in the cycle, otherwise their
-        // header would change while the posters stayed frozen.
-        val candidates = homeSpecs.filter { it.priority == 1 }
-        val spotlights = candidates.filter { it.slot in rotated }
-        val core = candidates
-            .filterNot { it.slot in rotated }
-            .take((BACKGROUND_REFRESH_ROWS - spotlights.size).coerceAtLeast(1))
-        val specs = core + spotlights
+    private suspend fun refreshAllRows() = coroutineScope {
+        val specs = homeSpecs
         if (specs.isEmpty()) return@coroutineScope
-
         specs.map { spec ->
             async {
                 val items = fetchRow(spec)
-                if (items.isNotEmpty()) publishRow(spec, items, allowInsert = true)
+                // allowInsert: re-attach shelves dropped earlier.
+                // dropEmpty=false: keep old items on a transient empty answer.
+                if (items.isNotEmpty()) {
+                    publishRow(spec, items, allowInsert = true, dropEmpty = false)
+                }
             }
         }.awaitAll()
+        finishLoad()
     }
 
     /**
@@ -602,7 +660,8 @@ class MainViewModel : ViewModel() {
             extras: Map<String, String> = emptyMap(),
             pages: Int = SECONDARY_PAGES,
             priority: Int = 2,
-        ) = RowSpec(slot, title, tmdbUrl, type, id, extras, pages, TMDB_PAGE_SIZE, priority)
+            sortByDate: Boolean = false,
+        ) = RowSpec(slot, title, tmdbUrl, type, id, extras, pages, TMDB_PAGE_SIZE, priority, sortByDate)
 
         fun cinemeta(
             slot: String,
@@ -611,9 +670,14 @@ class MainViewModel : ViewModel() {
             id: String,
             pages: Int = SECONDARY_PAGES,
             priority: Int = 2,
-        ) = RowSpec(slot, title, cinemetaUrl, type, id, emptyMap(), pages, CINEMETA_PAGE_SIZE, priority)
+            extras: Map<String, String> = emptyMap(),
+            sortByDate: Boolean = false,
+        ) = RowSpec(slot, title, cinemetaUrl, type, id, extras, pages, CINEMETA_PAGE_SIZE, priority, sortByDate)
 
         val rows = mutableListOf<RowSpec>()
+        // Derived, not hardcoded: the year rails would otherwise go stale every
+        // January and keep showing last year's "new" releases.
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
 
         // --- Above the fold: refreshed every cycle -------------------------
         rows += tmdb(
@@ -628,6 +692,47 @@ class MainViewModel : ViewModel() {
         rows += cinemeta("popular-movies", "Popular Movies", "movie", "top", PRIMARY_PAGES, priority = 1)
         rows += cinemeta("popular-series", "Popular Series", "series", "top", PRIMARY_PAGES, priority = 1)
         rows += spotlightSpec(SLOT_SPOTLIGHT_GENRE, tmdbUrl, cycle, genreSpotlightPool, TMDB_PAGE_SIZE)
+
+        // --- Fresh releases, right above the fold ---------------------------
+        // TMDB "latest" covers what just came out; the Cinemeta year catalogs
+        // carry real `released` dates, so those shelves are sorted newest-first
+        // by release date instead of the addon returning titles by popularity.
+        rows += tmdb(
+            slot = "new-releases",
+            title = "New Releases",
+            type = "movie",
+            id = "tmdb.latest",
+            pages = PRIMARY_PAGES,
+            priority = 1,
+        )
+        rows += tmdb(
+            slot = "new-series",
+            title = "New Series",
+            type = "series",
+            id = "tmdb.latest",
+            pages = PRIMARY_PAGES,
+            priority = 1,
+        )
+        rows += cinemeta(
+            slot = "recent-movies",
+            title = "Recently Added Movies",
+            type = "movie",
+            id = "year",
+            pages = PRIMARY_PAGES,
+            priority = 1,
+            extras = mapOf("genre" to currentYear.toString()),
+            sortByDate = true,
+        )
+        rows += cinemeta(
+            slot = "recent-series",
+            title = "Recently Added Series",
+            type = "series",
+            id = "year",
+            pages = PRIMARY_PAGES,
+            priority = 1,
+            extras = mapOf("genre" to currentYear.toString()),
+            sortByDate = true,
+        )
 
         // --- Indian cinema, shelf by shelf ---------------------------------
         rows += tmdb("hindi", "Bollywood & Hindi", "movie", "tmdb.language", mapOf("genre" to "Hindi"), PRIMARY_PAGES)
@@ -648,10 +753,22 @@ class MainViewModel : ViewModel() {
         rows += tmdb("kids-movies", "Kids & Family Movies", "movie", "tmdb.top", mapOf("genre" to "Family"))
         rows += tmdb("kids-tv", "Kids TV & Cartoons", "series", "tmdb.top", mapOf("genre" to "Kids"))
 
-        // --- Fresh releases -------------------------------------------------
-        rows += tmdb("new-releases", "New Releases", "movie", "tmdb.latest", pages = PRIMARY_PAGES)
-        rows += tmdb("year-2026", "2026 Releases", "movie", "tmdb.year", mapOf("genre" to "2026"))
-        rows += tmdb("year-2025", "2025 Releases", "movie", "tmdb.year", mapOf("genre" to "2025"))
+        // --- Year rails (derived from the current date) ---------------------
+        rows += tmdb(
+            "year-$currentYear",
+            "$currentYear Releases",
+            "movie",
+            "tmdb.year",
+            mapOf("genre" to currentYear.toString()),
+            sortByDate = true,
+        )
+        rows += tmdb(
+            "year-${currentYear - 1}",
+            "${currentYear - 1} Releases",
+            "movie",
+            "tmdb.year",
+            mapOf("genre" to (currentYear - 1).toString()),
+        )
 
         // --- Genre rails ----------------------------------------------------
         rows += tmdb("action", "Action & Adventure", "movie", "tmdb.top", mapOf("genre" to "Action"))
@@ -809,8 +926,18 @@ class MainViewModel : ViewModel() {
         _detail.value = _detail.value.copy(streams = allStreams, streamsLoading = false)
     }
 
-    /** Switch the detail page to another episode of the open series and optionally autoplay. */
-    fun selectEpisode(video: Video, onReadyToPlay: ((Stream) -> Unit)? = null) = viewModelScope.launch {
+    /**
+     * Switch the detail page to another episode of the open series and optionally
+     * autoplay. [audioLanguage] is the language chip chosen on the detail screen
+     * (or "Auto"); when the episode's streams arrive, the best source that
+     * actually advertises that language is selected first, exactly like the
+     * Play button does for a movie.
+     */
+    fun selectEpisode(
+        video: Video,
+        audioLanguage: String = "Auto",
+        onReadyToPlay: ((Stream) -> Unit)? = null,
+    ) = viewModelScope.launch {
         val current = _detail.value
         val meta = current.meta ?: return@launch
         val type = if (current.type == "movie") "series" else current.type
@@ -838,7 +965,9 @@ class MainViewModel : ViewModel() {
         android.util.Log.i("DigiXTV", "selectEpisode -> $streamId ($type)")
         val allStreams = fetchStreams(type, streamId)
         _detail.value = _detail.value.copy(streams = allStreams, streamsLoading = false)
-        allStreams.firstOrNull()?.let { stream ->
+        val networkKbps = app.networkMonitor.profile.value.effectiveKbps
+        val chosen = allStreams.findBestForAudio(audioLanguage, networkKbps) ?: allStreams.firstOrNull()
+        chosen?.let { stream ->
             onReadyToPlay?.invoke(stream)
         }
     }
@@ -879,7 +1008,9 @@ class MainViewModel : ViewModel() {
                     // Ranked snapshot: the player can start on the best source now.
                     onPartial?.invoke(
                         synchronized(collected) {
-                            collected.toList().sortedByDescending { it.score(preferFallback = false) }
+                            collected.toList().rankForPlayback(
+                                networkKbps = app.networkMonitor.profile.value.effectiveKbps,
+                            )
                         }
                     )
                 }
@@ -887,7 +1018,9 @@ class MainViewModel : ViewModel() {
         }
 
         synchronized(collected) {
-            collected.toList().sortedByDescending { it.score(preferFallback = false) }
+            collected.toList().rankForPlayback(
+                networkKbps = app.networkMonitor.profile.value.effectiveKbps,
+            )
         }
     }
 

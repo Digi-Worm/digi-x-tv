@@ -50,12 +50,16 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.digi.digix.DigiXApp
 import dev.digi.digix.cast.CastController
 import dev.digi.digix.data.Stream
 import dev.digi.digix.ui.cast.CastSheet
+import dev.digi.digix.ui.components.UpdateBanner
 import dev.digi.digix.ui.player.PlayerScreen
 import dev.digi.digix.ui.screens.AddonsScreen
 import dev.digi.digix.ui.screens.DetailScreen
@@ -328,6 +332,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     var tab by remember { mutableStateOf(Tab.Home) }
     var inDetail by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf<Stream?>(null) }
+    // Audio language chosen on the detail page; episode auto-play uses it too.
+    var detailAudioLanguage by remember { mutableStateOf("Auto") }
 
     // Height of the floating chrome; the page is inset by exactly this much so
     // nothing important is ever hidden underneath it. Starts at a close
@@ -381,13 +387,37 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     }
 
     // Keep the catalogue feeling alive while the TV sits on the home screen.
-    // Only the top shelves are re-fetched, and publishing is per-row, so the page
-    // never blanks or jumps; the viewer just sees newer titles drift in.
+    // Every shelf (new releases, categories, addons) is re-fetched and merged
+    // per-row, so the page never blanks or jumps; the viewer just sees newer
+    // titles drift in.
     LaunchedEffect(Unit) {
         while (true) {
             kotlinx.coroutines.delay(HOME_REFRESH_INTERVAL_MS)
             if (playing == null && !inDetail) vm.refreshHomeInBackground()
         }
+    }
+
+    // Returning from Detail/playback, switching back to Home, or resuming the
+    // app after the TV was asleep should not leave yesterday's dashboard on
+    // screen until the next 5-minute tick. refreshHomeIfStale is throttled
+    // (2 min) and runs inside the ViewModel's refresh lock, so these triggers
+    // are cheap and cannot stack.
+    LaunchedEffect(tab, inDetail, playing) {
+        if (tab == Tab.Home && !inDetail && playing == null) vm.refreshHomeIfStale()
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            // Never re-fetch thirty shelves while a video is playing; the
+            // return-to-Home trigger catches up as soon as playback ends.
+            if (event == Lifecycle.Event.ON_RESUME && playing == null) vm.refreshHomeIfStale()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(detail.meta?.id) {
+        detailAudioLanguage = "Auto"
     }
 
     // Player takes full screen
@@ -435,6 +465,11 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
             // Space owned by the floating chrome above us.
             Spacer(Modifier.height(headerHeight))
 
+            // Self-contained update strip: renders nothing unless a newer
+            // release is available (or its download/install is in progress),
+            // so it adds zero height in the normal case.
+            UpdateBanner()
+
             // ============ CONTENT AREA (edge-to-edge; screens own their padding) ============
             Box(Modifier.weight(1f)) {
                 if (inDetail) {
@@ -447,12 +482,13 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                         },
                         onEpisodeSelect = { video ->
                             vm.rememberPlayed(detail.meta)
-                            vm.selectEpisode(video) { stream ->
+                            vm.selectEpisode(video, detailAudioLanguage) { stream ->
                                 vm.selectStream(stream)
                                 playing = stream
                             }
                         },
                         onToggleLibrary = { vm.toggleLibrary(it) },
+                        onAudioLanguageChange = { detailAudioLanguage = it },
                         // Only touch devices get a cast affordance: a TV casting
                         // to itself is meaningless.
                         onCastRequest = if (castController != null) {

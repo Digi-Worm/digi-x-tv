@@ -10,6 +10,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,7 +24,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.digi.digix.DigiXApp
 import dev.digi.digix.data.StorageJanitor
+import dev.digi.digix.data.UpdateState
 import dev.digi.digix.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,6 +44,11 @@ fun SettingsScreen(
     var torrentLabel by remember { mutableStateOf("measuring…") }
     var busy by remember { mutableStateOf(false) }
     var lastClean by remember { mutableStateOf<String?>(null) }
+
+    // In-app update channel. Read-only here beyond calling the manager, which
+    // does all network/disk work off the main thread and publishes progress.
+    val updateManager = DigiXApp.instance.updateManager
+    val updateState by updateManager.state.collectAsState()
 
     fun refresh() {
         scope.launch {
@@ -99,6 +107,59 @@ fun SettingsScreen(
 
         SettingLine("App Name", "Digi X TV")
         SettingLine("Version", "${dev.digi.digix.BuildConfig.VERSION_NAME} (TV / Mobile)")
+        val updateRow = when (val s = updateState) {
+            is UpdateState.Available -> UpdateRow(
+                title = "App Updates",
+                value = "v${s.info.versionName} (build ${s.info.versionCode}) is available" +
+                    s.info.notes.takeIf { it.isNotBlank() }?.lineSequence()?.firstOrNull()?.let { " · $it" }.orEmpty(),
+                action = "Update",
+                enabled = true,
+                onClick = { updateManager.downloadAndInstall(s.info) },
+            )
+            is UpdateState.Checking -> UpdateRow(
+                title = "App Updates",
+                value = "Checking GitHub for a newer build…",
+                action = "Checking…",
+                enabled = false,
+                onClick = {},
+            )
+            is UpdateState.Downloading -> UpdateRow(
+                title = "App Updates",
+                value = "Downloading update" + (s.info?.let { " v${it.versionName}" } ?: "") +
+                    if (s.progress >= 0f) " · ${(s.progress * 100f).toInt().coerceIn(0, 100)}%" else "…",
+                action = "Downloading…",
+                enabled = false,
+                onClick = {},
+            )
+            is UpdateState.ReadyToInstall -> UpdateRow(
+                title = "App Updates",
+                value = "v${s.info?.versionName ?: "New build"} downloaded — tap Install to open the package installer",
+                action = "Install",
+                enabled = true,
+                onClick = { updateManager.installReady() },
+            )
+            is UpdateState.Failed -> UpdateRow(
+                title = "App Updates",
+                value = s.message,
+                action = if (s.signingConflict) "Open release" else "Retry",
+                enabled = true,
+                onClick = { updateManager.retry() },
+            )
+            UpdateState.Idle -> UpdateRow(
+                title = "App Updates",
+                value = "Up to date · Build ${dev.digi.digix.BuildConfig.VERSION_CODE} · auto-checks at launch",
+                action = "Check",
+                enabled = true,
+                onClick = { updateManager.checkForUpdate(force = true) },
+            )
+        }
+        ActionLine(
+            title = updateRow.title,
+            value = updateRow.value,
+            action = updateRow.action,
+            enabled = updateRow.enabled,
+            onClick = updateRow.onClick,
+        )
         SettingLine("UI Theme", "Cinema Dark (4K HDR)")
         SettingLine("Addons & Catalogs", "Managed dynamically via Addons tab")
         SettingLine("Playback Engine", "ExoPlayer Hardware Decoding & High-Performance Torrent Engine")
@@ -137,6 +198,14 @@ fun SettingsScreen(
         }
     }
 }
+
+private data class UpdateRow(
+    val title: String,
+    val value: String,
+    val action: String,
+    val enabled: Boolean,
+    val onClick: () -> Unit,
+)
 
 @Composable
 private fun SettingLine(title: String, value: String) {

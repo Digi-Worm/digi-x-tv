@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    FileProvider roots for the in-app updater.
+
+    Only the staged update APK is shared: UpdateManager writes it to
+    cacheDir/updates/update.apk and hands it to the package installer via a
+    content:// URI with a one-shot read grant. Nothing else in app storage is
+    exposed.
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="updates" path="updates/" />
+</paths>

@@ -91,10 +91,14 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.material3.Text
 import dev.digi.digix.R
+import dev.digi.digix.DigiXApp
+import dev.digi.digix.data.LanguageNames
 import dev.digi.digix.data.Stream
 import dev.digi.digix.data.TorrentEngine
+import dev.digi.digix.data.audioCandidates
 import dev.digi.digix.data.availableAudioLanguages
 import dev.digi.digix.data.findBestForAudio
+import dev.digi.digix.data.rankForPlayback
 import dev.digi.digix.ui.theme.Accent
 import dev.digi.digix.ui.theme.Bg
 import dev.digi.digix.ui.theme.Muted
@@ -109,6 +113,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private const val PREFETCH_BYTES = 256L * 1024
+/** Hard ceiling on automatic source hops in one playback session. */
+private const val MAX_AUTO_SWITCHES = 6
 /**
  * How long the play button may block before ExoPlayer is handed the local URL.
  * The torrent server waits per piece on demand, so a short head start beats a
@@ -126,23 +132,103 @@ private fun Stream.failKey(): String =
 /**
  * Order candidate sources for automatic failover.
  *
- * Decodability comes first, then the normal score. A 10-bit x265 file cannot be
- * played on this TV no matter how healthy its swarm is, so every failover path
- * must rank it below any 8-bit alternative - otherwise the player hops from one
- * undecodable file to the next and the viewer sees it as endless source switching.
+ * Decodability comes first, then the network-aware score, and — when the viewer
+ * chose an audio language — only sources that actually advertise that language.
+ * A 10-bit x265 file cannot be played on this TV no matter how healthy its
+ * swarm is, so every failover path must rank it below any 8-bit alternative;
+ * otherwise the player hops from one undecodable file to the next and the
+ * viewer sees it as endless source switching.
  */
 private fun List<Stream>.bestFallbacks(
     failed: Collection<String>,
     torrentEngine: TorrentEngine,
     preferFallback: Boolean,
-): Stream? = asSequence()
+    networkKbps: Int = 0,
+    language: String? = null,
+): Stream? = audioCandidates(language, networkKbps, preferFallback)
+    .asSequence()
     .filter { it.failKey() !in failed }
     .filter { s -> s.infoHash.isNullOrBlank() || !torrentEngine.isKnownDead(s.infoHash!!) }
-    .sortedWith(
-        compareByDescending<Stream> { !it.isTenBit }
-            .thenByDescending { it.score(preferFallback = preferFallback) }
-    )
     .firstOrNull()
+
+private fun Stream.sameSource(other: Stream): Boolean = failKey() == other.failKey()
+
+/** The audio tracks Media3 actually exposes for the loaded file, in order. */
+private fun Tracks.audioTrackRefs(): List<Pair<Tracks.Group, Int>> {
+    val out = mutableListOf<Pair<Tracks.Group, Int>>()
+    groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
+        for (i in 0 until group.length) {
+            if (runCatching { group.isTrackSupported(i) }.getOrDefault(true)) {
+                out += group to i
+            }
+        }
+    }
+    return out
+}
+
+/** First embedded track matching [language], or null when the file has none. */
+private fun Tracks.findAudioTrack(language: String): Pair<Tracks.Group, Int>? {
+    for ((group, i) in audioTrackRefs()) {
+        val format = group.getTrackFormat(i)
+        if (LanguageNames.matches(language, format.language, format.label)) return group to i
+    }
+    return null
+}
+
+private fun Tracks.selectedAudioRef(): Pair<Tracks.Group, Int>? {
+    for ((group, i) in audioTrackRefs()) {
+        if (runCatching { group.isTrackSelected(i) }.getOrDefault(false)) return group to i
+    }
+    return null
+}
+
+/** Canonical language of the track that is actually playing right now. */
+private fun Tracks.selectedAudioLanguage(): String? {
+    val (group, i) = selectedAudioRef() ?: return null
+    val format = group.getTrackFormat(i)
+    return LanguageNames.canonical(format.language)
+        ?: LanguageNames.fromLabel(format.label)
+}
+
+private fun trackLanguage(group: Tracks.Group, index: Int): String? {
+    val format = group.getTrackFormat(index)
+    return LanguageNames.canonical(format.language) ?: LanguageNames.fromLabel(format.label)
+}
+
+private fun trackLabel(group: Tracks.Group, index: Int): String {
+    val format = group.getTrackFormat(index)
+    return format.label?.takeIf { it.isNotBlank() }
+        ?: LanguageNames.displayName(format.language)
+        ?: "Audio ${index + 1}"
+}
+
+/** Stable key describing the container's audio layout, for auto-selection effects. */
+private fun Tracks.audioSignature(): String = buildString {
+    groups.forEachIndexed { gi, group ->
+        if (group.type != C.TRACK_TYPE_AUDIO) return@forEachIndexed
+        append(gi).append(':')
+        for (i in 0 until group.length) {
+            val f = group.getTrackFormat(i)
+            append(f.language.orEmpty()).append('/')
+                .append(f.label.orEmpty()).append('/')
+                .append(f.channelCount).append(',')
+        }
+        append(';')
+    }
+}
+
+/**
+ * Errors worth retrying on the same torrent before giving up: peer/network
+ * hiccups. Decoder and container failures will never heal, so those switch
+ * source immediately instead of burning three retries over ~5 seconds.
+ */
+private fun PlaybackException.isTransientSourceError(): Boolean = when (errorCode) {
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+    PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+    PlaybackException.ERROR_CODE_TIMEOUT -> true
+    else -> false
+}
 
 private enum class Control(val label: String) {
     Rewind("10s back"),
@@ -193,7 +279,12 @@ fun PlayerScreen(
     onEnded: () -> Unit,
 ) {
     val context = LocalContext.current
+    val app = DigiXApp.instance
     val engineState by torrentEngine.state.collectAsState()
+    // Measured internet speed drives both the initial Auto pick and failover.
+    val networkProfile by app.networkMonitor.profile.collectAsState()
+    val networkKbps = networkProfile.effectiveKbps
+    val networkKbpsState = rememberUpdatedState(networkKbps)
 
     var currentStream by remember(stream) { mutableStateOf(stream) }
     var isAutoAdaptive by remember { mutableStateOf(true) }
@@ -202,7 +293,14 @@ fun PlayerScreen(
     var hudNotification by remember { mutableStateOf<String?>(null) }
     var hasStartedPlaying by remember { mutableStateOf(false) }
     var autoDowngraded by remember { mutableStateOf(false) }
+    // Audio language the viewer asked for. Kept across source/quality switches.
     var preferredAudioLanguage by remember { mutableStateOf<String?>(null) }
+    // "streamKey|language" for which the embedded-track auto-selection already
+    // ran. Without this the 500 ms tracks ticker kept re-applying the old
+    // preferred language and reverted an explicit internal-track choice.
+    var audioAppliedFor by remember { mutableStateOf<String?>(null) }
+    // Automatic source hops in this session; prevents an endless switch loop.
+    var autoSwitches by remember { mutableIntStateOf(0) }
 
     var resolvedUrl by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -219,6 +317,9 @@ fun PlayerScreen(
     // Invalidates any delayed retry Runnable whenever the active stream changes, so a
     // retry queued for an old URL can never prepare over the new one.
     var retryGeneration by remember { mutableIntStateOf(0) }
+    // Stream key of the media item currently handed to ExoPlayer. A late error
+    // from the previous source must not mark the newly selected source failed.
+    var preparedStreamKey by remember { mutableStateOf<String?>(null) }
 
     // Overlay state machine
     var overlayVisible by remember { mutableStateOf(true) }
@@ -234,6 +335,25 @@ fun PlayerScreen(
     val isTorrent = !currentStream.infoHash.isNullOrBlank()
     val preparing = resolvedUrl == null && error == null
 
+    /**
+     * Pick the next source for automatic failover, respecting the selected
+     * audio language and the speed budget, and count the hop. Returns null when
+     * auto-switching is off, the budget is exhausted, or no suitable source is
+     * left — callers then surface an error instead of hopping forever.
+     */
+    fun nextFallback(preferFallback: Boolean): Stream? {
+        if (!isAutoAdaptive || autoSwitches >= MAX_AUTO_SWITCHES) return null
+        val fallback = allStreams.bestFallbacks(
+            failed = failedStreamKeys,
+            torrentEngine = torrentEngine,
+            preferFallback = preferFallback,
+            networkKbps = networkKbpsState.value,
+            language = preferredAudioLanguage,
+        ) ?: return null
+        autoSwitches++
+        return fallback
+    }
+
     // Resolve the active stream into a playable URL.
     LaunchedEffect(currentStream) {
         resolvedUrl = null
@@ -243,17 +363,33 @@ fun PlayerScreen(
         retryGeneration++
         maxPositionMs = 0L
         hasStartedPlaying = false
+        // A new source reloads tracks; let the preferred audio language be
+        // applied to the new container once those tracks arrive. Clearing the
+        // old Tracks here prevents the auto-select effect from matching the
+        // previous file's tracks against the new stream key.
+        audioAppliedFor = null
+        tracks = Tracks.EMPTY
+        // Force the prepare effect to re-run even when two sources resolve to
+        // the same local URL string (same port + same file index).
+        prepareNonce++
         try {
             // Prefer a torrent that is already serving data. The detail screen
             // prewarms the top candidates, so picking a warm one means Play starts
             // in well under a second instead of waiting on a cold peer handshake.
-            if (currentStream.url.isNullOrBlank() && isTorrent) {
+            //
+            // Only do this in Auto mode, never for a manual quality/audio pick,
+            // and never for a stream this session already failed: the old code
+            // could bounce from a failed source to the warm copy of the same
+            // failed source and back, which looked like endless stream switching.
+            if (isAutoAdaptive && currentStream.url.isNullOrBlank() && isTorrent) {
                 val warm = allStreams
+                    .audioCandidates(preferredAudioLanguage, networkKbpsState.value)
                     .filter { !it.infoHash.isNullOrBlank() }
                     .filter { !torrentEngine.isKnownDead(it.infoHash!!) }
+                    .filter { it.failKey() !in failedStreamKeys }
                     .filter { torrentEngine.isReady(it.infoHash!!) }
-                    .maxByOrNull { it.score(preferFallback = false) }
-                if (warm != null && warm.failKey() != currentStream.failKey()) {
+                    .firstOrNull()
+                if (warm != null && !warm.sameSource(currentStream)) {
                     currentStream = warm
                     return@LaunchedEffect
                 }
@@ -274,17 +410,11 @@ fun PlayerScreen(
                 if (!ok) {
                     val key = currentStream.failKey()
                     failedStreamKeys.add(key)
-                    if (isAutoAdaptive) {
-                        val fallback = allStreams.bestFallbacks(
-                            failed = failedStreamKeys,
-                            torrentEngine = torrentEngine,
-                            preferFallback = false,
-                        )
-                        if (fallback != null) {
-                            hudNotification = "Source unavailable · Finding next best source…"
-                            currentStream = fallback
-                            return@LaunchedEffect
-                        }
+                    val fallback = nextFallback(preferFallback = false)
+                    if (fallback != null) {
+                        hudNotification = "Source unavailable · Finding next best source…"
+                        currentStream = fallback
+                        return@LaunchedEffect
                     }
                     error = torrentEngine.state.value.error ?: "Could not load this torrent"
                     return@LaunchedEffect
@@ -317,17 +447,11 @@ fun PlayerScreen(
                 } else {
                     val key = currentStream.failKey()
                     failedStreamKeys.add(key)
-                    if (isAutoAdaptive) {
-                        val fallback = allStreams.bestFallbacks(
-                            failed = failedStreamKeys,
-                            torrentEngine = torrentEngine,
-                            preferFallback = false,
-                        )
-                        if (fallback != null) {
-                            hudNotification = "Connecting to alternative source…"
-                            currentStream = fallback
-                            return@LaunchedEffect
-                        }
+                    val fallback = nextFallback(preferFallback = false)
+                    if (fallback != null) {
+                        hudNotification = "Connecting to alternative source…"
+                        currentStream = fallback
+                        return@LaunchedEffect
                     }
                     error = "Torrent file could not be served"
                 }
@@ -347,17 +471,11 @@ fun PlayerScreen(
             if (e !is kotlinx.coroutines.CancellationException) {
                 val key = currentStream.failKey()
                 failedStreamKeys.add(key)
-                if (isAutoAdaptive) {
-                    val fallback = allStreams.bestFallbacks(
-                        failed = failedStreamKeys,
-                        torrentEngine = torrentEngine,
-                        preferFallback = false,
-                    )
-                    if (fallback != null) {
-                        hudNotification = "Connecting to alternative source…"
-                        currentStream = fallback
-                        return@LaunchedEffect
-                    }
+                val fallback = nextFallback(preferFallback = false)
+                if (fallback != null) {
+                    hudNotification = "Connecting to alternative source…"
+                    currentStream = fallback
+                    return@LaunchedEffect
                 }
                 error = "Failed to resolve stream: ${e.message?.take(100)}"
                 Log.e("PlayerScreen", "Stream resolution failed", e)
@@ -441,6 +559,14 @@ fun PlayerScreen(
         player
     }
 
+    /** Apply an embedded audio track override immediately. */
+    fun applyAudioChoice(group: TrackGroup, index: Int) {
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .setOverrideForType(TrackSelectionOverride(group, index))
+            .build()
+    }
+
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -454,15 +580,17 @@ fun PlayerScreen(
                     } else if (isAutoAdaptive) {
                         // Delay 3s before switching — ExoPlayer sometimes fires ENDED then
                         // immediately transitions to READY on its own (HTTP reconnect).
+                        // Capture the source+generation: a delayed runnable must never
+                        // mark a newer stream failed or switch away from the viewer's
+                        // manual pick.
+                        val endedGen = retryGeneration
+                        val endedKey = currentStream.failKey()
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            if (endedGen != retryGeneration) return@postDelayed
+                            if (currentStream.failKey() != endedKey) return@postDelayed
                             if (exoPlayer.playbackState != Player.STATE_ENDED) return@postDelayed
-                            val key = currentStream.failKey()
-                            failedStreamKeys.add(key)
-                            val fallback = allStreams.bestFallbacks(
-                                failed = failedStreamKeys,
-                                torrentEngine = torrentEngine,
-                                preferFallback = true,
-                            )
+                            failedStreamKeys.add(endedKey)
+                            val fallback = nextFallback(preferFallback = true)
                             if (fallback != null) {
                                 val targetLabel = fallback.qualityLabel.ifEmpty { "alternative source" }
                                 hudNotification = "Source stalled · Switching to $targetLabel…"
@@ -486,8 +614,20 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(e: PlaybackException) {
-                // For torrent streams: retry up to 3 times with backoff before switching source
-                if (retries < 3 && !currentStream.infoHash.isNullOrBlank()) {
+                // Ignore an error raised by the media item that was already
+                // replaced; acting on it would penalise the new source.
+                val activeKey = currentStream.failKey()
+                val handedKey = preparedStreamKey
+                if (handedKey != null && handedKey != activeKey) {
+                    Log.d("PlayerScreen", "ignoring stale player error from $handedKey (active $activeKey)")
+                    return
+                }
+                // Retry only transient peer/network hiccups on the same source.
+                // Decoder/container failures are fatal and used to burn three
+                // retries (~5 s of black screen) before finally switching.
+                val isTorrentSource = !currentStream.infoHash.isNullOrBlank()
+                val maxRetries = if (isTorrentSource) 2 else 1
+                if (e.isTransientSourceError() && retries < maxRetries && resolvedUrl != null) {
                     retries++
                     isBuffering = true
                     resolvedUrl?.let { url ->
@@ -495,10 +635,12 @@ fun PlayerScreen(
                         // earlier stream can never prepare over the new one.
                         val gen = retryGeneration
                         val attempt = retries
+                        val retryKey = currentStream.failKey()
                         val safePosition = maxPositionMs.coerceAtLeast(0)
-                        val delayMs = when (attempt) { 1 -> 600L; 2 -> 1_500L; else -> 3_000L }
+                        val delayMs = when (attempt) { 1 -> 500L; 2 -> 1_500L; else -> 2_500L }
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                             if (gen != retryGeneration) return@postDelayed
+                            if (currentStream.failKey() != retryKey) return@postDelayed
                             runCatching {
                                 prepareNonce++
                                 exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(url)), safePosition)
@@ -507,28 +649,32 @@ fun PlayerScreen(
                             }
                         }, delayMs)
                     }
-                } else if (isAutoAdaptive) {
+                } else {
                     val key = currentStream.failKey()
                     failedStreamKeys.add(key)
-                    val fallback = allStreams.bestFallbacks(
-                        failed = failedStreamKeys,
-                        torrentEngine = torrentEngine,
-                        preferFallback = true,
-                    )
-                    if (fallback != null) {
-                        savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(maxPositionMs)
-                        val targetLabel = fallback.qualityLabel.ifEmpty { "alternative source" }
-                        hudNotification = "Source unavailable · Switching to $targetLabel"
-                        currentStream = fallback
-                        retries = 0
-                        error = null
+                    if (isAutoAdaptive) {
+                        val fallback = nextFallback(preferFallback = true)
+                        if (fallback != null) {
+                            savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(maxPositionMs)
+                            val targetLabel = fallback.qualityLabel.ifEmpty { "alternative source" }
+                            hudNotification = "Source unavailable · Switching to $targetLabel"
+                            currentStream = fallback
+                            retries = 0
+                            error = null
+                        } else {
+                            error = when {
+                                autoSwitches >= MAX_AUTO_SWITCHES ->
+                                    "Tried $MAX_AUTO_SWITCHES sources without playback · Try another title"
+                                preferredAudioLanguage != null ->
+                                    "No other ${preferredAudioLanguage} source available · Pick another audio option"
+                                else -> e.message?.take(180) ?: "Playback failed"
+                            }
+                            isBuffering = false
+                        }
                     } else {
                         error = e.message?.take(180) ?: "Playback failed"
                         isBuffering = false
                     }
-                } else {
-                    error = e.message?.take(180) ?: "Playback failed"
-                    isBuffering = false
                 }
             }
         }
@@ -570,6 +716,7 @@ fun PlayerScreen(
         resolvedUrl?.let {
             try {
                 val targetPos = if (savedPositionMs > 0) savedPositionMs else startPositionMs
+                preparedStreamKey = currentStream.failKey()
                 exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(it)), targetPos)
                 exoPlayer.prepare()
                 exoPlayer.playWhenReady = true
@@ -587,25 +734,74 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-select container track matching preferred audio language if present
-    LaunchedEffect(tracks, preferredAudioLanguage) {
+    val audioSignature = remember(tracks) { tracks.audioSignature() }
+    val selectedAudioLang = remember(tracks) { tracks.selectedAudioLanguage() }
+
+    // Apply the viewer's preferred audio language to the embedded tracks of the
+    // active file. Runs when the stream or container layout changes, and only
+    // once per (stream, language): explicit internal-track choices are recorded
+    // in audioAppliedFor so the 500 ms tracks ticker can never revert them.
+    LaunchedEffect(currentStream.failKey(), preferredAudioLanguage, audioSignature) {
         val lang = preferredAudioLanguage ?: return@LaunchedEffect
-        tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
-            for (i in 0 until group.length) {
-                val format = group.getTrackFormat(i)
-                val langTag = format.language.orEmpty()
-                val label = format.label.orEmpty()
-                val matches = langTag.startsWith(lang.take(2), ignoreCase = true) ||
-                    langTag.equals(lang, ignoreCase = true) ||
-                    label.contains(lang, ignoreCase = true)
-                if (matches) {
-                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                        .build()
-                    break
-                }
+        val marker = "${currentStream.failKey()}|$lang"
+        if (audioAppliedFor == marker) return@LaunchedEffect
+        if (tracks.audioTrackRefs().isEmpty()) return@LaunchedEffect
+
+        // "Dual Audio"/"Multi Audio" describe a source, not a single embedded
+        // track; there is nothing specific to match.
+        if (lang.equals("Dual Audio", true) || lang.equals("Multi Audio", true)) {
+            audioAppliedFor = marker
+            return@LaunchedEffect
+        }
+
+        val match = tracks.findAudioTrack(lang)
+        if (match != null) {
+            val (group, index) = match
+            if (!runCatching { group.isTrackSelected(index) }.getOrDefault(false)) {
+                applyAudioChoice(group.mediaTrackGroup, index)
             }
+            audioAppliedFor = marker
+            return@LaunchedEffect
+        }
+
+        // No embedded track matches the language we asked for.
+        audioAppliedFor = marker
+        val actual = tracks.selectedAudioLanguage()
+        val multipleTracks = tracks.audioTrackRefs().size > 1
+        val targetCanonical = LanguageNames.canonical(lang)
+        // Only call the source "wrong language" when the file clearly exposes
+        // several tracks and the active one has a different known language.
+        // Untagged single-track files are accepted as advertised; old MKVs
+        // often carry no language metadata at all.
+        val clearlyDifferent = multipleTracks && actual != null && targetCanonical != null &&
+            !actual.equals(targetCanonical, ignoreCase = true)
+
+        if (clearlyDifferent && isAutoAdaptive) {
+            // The source advertised Hindi but its tracks are Telugu/etc. Move
+            // to the next source that actually advertises the language.
+            val next = allStreams.audioCandidates(lang, networkKbpsState.value)
+                .firstOrNull {
+                    !it.sameSource(currentStream) &&
+                        it.failKey() !in failedStreamKeys &&
+                        (it.infoHash.isNullOrBlank() || !torrentEngine.isKnownDead(it.infoHash!!))
+                }
+            if (next != null && autoSwitches < MAX_AUTO_SWITCHES) {
+                failedStreamKeys.add(currentStream.failKey())
+                autoSwitches++
+                savedPositionMs = maxOf(savedPositionMs, positionMs, maxPositionMs)
+                hasStartedPlaying = false
+                audioAppliedFor = null
+                hudNotification = "Switching to another $lang source…"
+                currentStream = next
+                return@LaunchedEffect
+            }
+        }
+
+        if (clearlyDifferent) {
+            // No matching source left: stop claiming the wrong language is
+            // selected, and tell the viewer instead of silently staying on it.
+            preferredAudioLanguage = null
+            hudNotification = "$lang audio is not available in this source"
         }
     }
 
@@ -618,11 +814,7 @@ fun PlayerScreen(
             if (isBuffering && isAutoAdaptive && hasStartedPlaying && !autoDowngraded && resolvedUrl != null && maxPositionMs > 10_000L) {
                 val key = currentStream.failKey()
                 failedStreamKeys.add(key)
-                val fallback = allStreams.bestFallbacks(
-                    failed = failedStreamKeys,
-                    torrentEngine = torrentEngine,
-                    preferFallback = true,
-                )
+                val fallback = nextFallback(preferFallback = true)
                 if (fallback != null) {
                     autoDowngraded = true
                     hasStartedPlaying = false
@@ -644,13 +836,16 @@ fun PlayerScreen(
     // bytes), so nothing failed and nothing switched. Measured: 1 seed, 0%,
     // ~40s of black screen before the swarm happened to recover.
     //
-    // If a torrent hasn't produced meaningfully download progress in 12s, treat
-    // it as dead and move to the next best source instead of waiting.
+    // If a torrent hasn't produced meaningful download progress in 15s, treat
+    // it as dead and move to the next best source instead of waiting. 15s (not
+    // 12) avoids abandoning a healthy swarm that is still ramping after a
+    // network-speed-aware pick, while still rescuing a dead one quickly.
     LaunchedEffect(currentStream, resolvedUrl, hasStartedPlaying, isAutoAdaptive) {
         if (resolvedUrl == null || hasStartedPlaying || !isAutoAdaptive) return@LaunchedEffect
         if (currentStream.infoHash.isNullOrBlank()) return@LaunchedEffect
         val startedOn = currentStream.failKey()
-        delay(12_000)
+        delay(15_000)
+        if (currentStream.failKey() != startedOn || hasStartedPlaying) return@LaunchedEffect
         // Still on the same source, still not playing, still no real throughput.
         //
         // Health must be judged by download rate, not by `progress`. Progress is the
@@ -663,17 +858,22 @@ fun PlayerScreen(
         if (progressed || !isBuffering) return@LaunchedEffect
 
         failedStreamKeys.add(startedOn)
-        val fallback = allStreams.bestFallbacks(
-            failed = failedStreamKeys,
-            torrentEngine = torrentEngine,
-            preferFallback = true,
-        )
+        val fallback = nextFallback(preferFallback = true)
         if (fallback != null) {
             val targetLabel = fallback.qualityLabel.ifEmpty { "another source" }
             hudNotification = "This source is too slow · Switching to $targetLabel"
             currentStream = fallback
             retries = 0
             error = null
+        } else if (isAutoAdaptive) {
+            error = when {
+                autoSwitches >= MAX_AUTO_SWITCHES ->
+                    "Tried $MAX_AUTO_SWITCHES sources without playback · Try another title"
+                preferredAudioLanguage != null ->
+                    "No other ${preferredAudioLanguage} source is responding · Pick another audio option"
+                else -> "This source is too slow and no alternative was found"
+            }
+            isBuffering = false
         }
     }
 
@@ -687,13 +887,13 @@ fun PlayerScreen(
     // unknown because the container is parsed but no frame is ever produced.
     //
     // Symptom signature: torrent downloading healthily, no duration, no position
-    // progress, still buffering. If that holds for 10s the file cannot be decoded
+    // progress, still buffering. If that holds for 12s the file cannot be decoded
     // by this hardware, so stop retrying it and move to a source that can play.
     LaunchedEffect(currentStream, resolvedUrl, prepareNonce, hasStartedPlaying, isAutoAdaptive) {
         if (resolvedUrl == null || hasStartedPlaying || !isAutoAdaptive) return@LaunchedEffect
         if (currentStream.infoHash.isNullOrBlank()) return@LaunchedEffect
         val watched = currentStream.failKey()
-        delay(10_000)
+        delay(12_000)
         // Only act if we are still on the same source and it still has not begun.
         if (currentStream.failKey() != watched || hasStartedPlaying) return@LaunchedEffect
         if (maxPositionMs > 1_000L || durationMs > 0L) return@LaunchedEffect
@@ -706,15 +906,11 @@ fun PlayerScreen(
 
         Log.w(
             "PlayerScreen",
-            "undecodable source: no duration/frames after 10s despite ${engine.downloadRate / 1024}KB/s " +
+            "undecodable source: no duration/frames after 12s despite ${engine.downloadRate / 1024}KB/s " +
                 "and ${engine.peers} peers - switching",
         )
         failedStreamKeys.add(watched)
-        val fallback = allStreams.bestFallbacks(
-            failed = failedStreamKeys,
-            torrentEngine = torrentEngine,
-            preferFallback = true,
-        )
+        val fallback = nextFallback(preferFallback = true)
         if (fallback != null) {
             val targetLabel = fallback.qualityLabel.ifEmpty { "another source" }
             hudNotification = "This file will not decode on this TV · Switching to $targetLabel"
@@ -722,7 +918,11 @@ fun PlayerScreen(
             retries = 0
             error = null
         } else {
-            error = "No source on this TV can decode · Try another title"
+            error = if (autoSwitches >= MAX_AUTO_SWITCHES) {
+                "Tried $MAX_AUTO_SWITCHES sources without playback · Try another title"
+            } else {
+                "No source on this TV can decode · Try another title"
+            }
             isBuffering = false
         }
     }
@@ -758,49 +958,67 @@ fun PlayerScreen(
     val internalAudioTracks = remember(tracks) { trackChoices(tracks, C.TRACK_TYPE_AUDIO, "Audio") }
     val availableAudios = remember(allStreams) { allStreams.availableAudioLanguages() }
 
-    val audioChoices = remember(internalAudioTracks, availableAudios, currentStream, preferredAudioLanguage) {
+    val audioChoices = remember(
+        internalAudioTracks,
+        availableAudios,
+        currentStream,
+        preferredAudioLanguage,
+        selectedAudioLang,
+        allStreams,
+        networkKbps,
+    ) {
         val list = mutableListOf<TrackChoice>()
 
-        // 1. All available audio languages detected across content sources
+        // 1. Source-level languages: "play this language from the best source
+        // that actually advertises it". findBestForAudio is strict now, so a
+        // language chip can never silently land on a different language.
         availableAudios.forEachIndexed { idx, lang ->
-            val best = allStreams.findBestForAudio(lang)
-            if (best != null) {
-                val isCurrentStream = (best.infoHash != null && best.infoHash == currentStream.infoHash) ||
-                    (best.url != null && best.url == currentStream.url)
-                val isSelected = if (preferredAudioLanguage != null) {
-                    lang.equals(preferredAudioLanguage, ignoreCase = true)
-                } else {
-                    isCurrentStream
-                }
-                val q = best.qualityLabel.ifEmpty { "HD" }
-                val detailParts = listOfNotNull(
-                    if (isCurrentStream) "Active source" else "Best quality source",
-                    q,
-                    best.sizeLabel,
-                    if (best.seeders > 0) "${best.seeders} seeds" else null,
-                )
-                list += TrackChoice(
-                    label = lang,
-                    detail = detailParts.joinToString(" · "),
-                    group = null,
-                    index = idx,
-                    selected = isSelected,
-                    targetStream = best,
-                    targetLanguage = lang,
-                )
+            val best = allStreams.findBestForAudio(lang, networkKbps) ?: return@forEachIndexed
+            val isCurrentStream = best.sameSource(currentStream)
+            val targetCanonical = LanguageNames.canonical(lang) ?: lang
+            // Mark the chip selected from the track that is actually playing,
+            // not from the language we merely asked for. The old code could
+            // highlight "Hindi" while the Telugu track was still audible.
+            val actualMatches = selectedAudioLang?.equals(targetCanonical, ignoreCase = true) == true
+            val isSelected = if (selectedAudioLang != null) {
+                actualMatches
+            } else {
+                preferredAudioLanguage?.equals(lang, ignoreCase = true) == true ||
+                    (preferredAudioLanguage == null && isCurrentStream)
             }
+            val q = best.qualityLabel.ifEmpty { "HD" }
+            val detailParts = listOfNotNull(
+                when {
+                    actualMatches -> "Playing now"
+                    isCurrentStream -> "Current source"
+                    else -> "Best source for this language"
+                },
+                q,
+                best.sizeLabel,
+                if (best.seeders > 0) "${best.seeders} seeds" else null,
+            )
+            list += TrackChoice(
+                label = lang,
+                detail = detailParts.joinToString(" · "),
+                group = null,
+                index = idx,
+                selected = isSelected,
+                targetStream = best,
+                targetLanguage = lang,
+            )
         }
 
-        // 2. Any internal audio tracks detected in the currently playing file
-        if (internalAudioTracks.size > 1) {
-            internalAudioTracks.forEach { t ->
-                list += t
+        // 2. Embedded tracks from the currently playing container. Show them
+        // when the file is multi-audio, when there are no source-level tags, or
+        // when a track exposes a language the release metadata did not mention
+        // (the exact case behind "select Hindi, stays Telugu": the only Hindi
+        // track exists inside a file titled Telugu).
+        val appending = internalAudioTracks.size > 1 || list.isEmpty() ||
+            internalAudioTracks.any { t ->
+                t.targetLanguage?.let { ln -> availableAudios.none { it.equals(ln, true) } } ?: true
             }
-        }
-
-        // Fallback to internal tracks if no source-level audio tags
-        if (list.isEmpty()) {
-            list.addAll(internalAudioTracks)
+        if (appending) {
+            list += internalAudioTracks
         }
         list
     }
@@ -820,27 +1038,40 @@ fun PlayerScreen(
         ) + trackChoices(tracks, C.TRACK_TYPE_TEXT, "Subtitle")
     }
 
-    val qualityChoices = remember(allStreams, currentStream, isAutoAdaptive) {
+    // Quality order follows the measured connection and, when the viewer chose
+    // an audio language, only lists sources that keep that language available.
+    val qualityCandidates = remember(allStreams, currentStream, networkKbps, preferredAudioLanguage) {
+        if (allStreams.isNotEmpty()) {
+            val ranked = allStreams.rankForPlayback(networkKbps)
+            val language = preferredAudioLanguage
+            val kept = if (language == null) ranked else ranked.filter { it.hasAudio(language) }
+            kept.ifEmpty { ranked }
+        } else {
+            listOf(currentStream)
+        }
+    }
+    val autoBest = qualityCandidates.firstOrNull()
+
+    val qualityChoices = remember(qualityCandidates, currentStream, isAutoAdaptive, networkProfile) {
         val list = mutableListOf<TrackChoice>()
+        val bestLabel = autoBest?.qualityLabel?.takeIf { it.isNotBlank() } ?: "best source"
         list += TrackChoice(
             label = "Auto (Adaptive)",
-            detail = "Recommended · Adapts quality to network speed & TV",
+            detail = "Recommended · $bestLabel fits your ${networkProfile.label()} connection",
             group = null,
             index = 0,
             selected = isAutoAdaptive,
         )
-        val displayCandidates = if (allStreams.isNotEmpty()) allStreams else listOf(currentStream)
-        displayCandidates.forEachIndexed { idx, s ->
+        qualityCandidates.forEachIndexed { idx, s ->
             val q = s.qualityLabel.ifEmpty { "HD" }
+            val need = s.estimatedBitrateKbps / 1000f
             val detailParts = listOfNotNull(
+                "${"%.0f".format(need)} Mbps needed",
                 s.sizeLabel,
                 if (s.seeders > 0) "${s.seeders} seeds" else null,
                 s.name?.take(30) ?: s.title?.substringBefore("\n")?.take(30),
             )
-            val isThisSelected = !isAutoAdaptive && (
-                (s.infoHash != null && s.infoHash == currentStream.infoHash) ||
-                (s.url != null && s.url == currentStream.url)
-            )
+            val isThisSelected = !isAutoAdaptive && s.sameSource(currentStream)
             list += TrackChoice(
                 label = "$q ${if (idx == 0) "(Best)" else ""}",
                 detail = detailParts.joinToString(" · ").takeIf { it.isNotBlank() },
@@ -855,37 +1086,103 @@ fun PlayerScreen(
     fun chooseAudio(index: Int) {
         val choice = audioChoices.getOrNull(index) ?: return
 
-        // Case 1: Internal track in active container
+        // Case 1: An embedded track in the active container. Apply it straight
+        // away, remember its language for future source switches, and mark it
+        // as applied so the auto-select effect cannot undo this explicit pick
+        // on the next tracks tick.
         if (choice.group != null) {
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                .setOverrideForType(TrackSelectionOverride(choice.group, choice.index))
-                .build()
-            hudNotification = "Audio: ${choice.label}"
+            applyAudioChoice(choice.group, choice.index)
+            val lang = choice.targetLanguage
+            preferredAudioLanguage = lang
+            audioAppliedFor = "${currentStream.failKey()}|${lang.orEmpty()}"
+            val name = choice.label.ifBlank { LanguageNames.displayName(lang) ?: "Audio" }
+            hudNotification = "Audio: $name"
             return
         }
 
-        // Case 2: Language selected from content sources -> Auto-select best quality & performance stream
-        val target = choice.targetStream
-        val lang = choice.targetLanguage
-        if (target != null) {
-            preferredAudioLanguage = lang
-            val isSame = (target.infoHash != null && target.infoHash == currentStream.infoHash) ||
-                (target.url != null && target.url == currentStream.url)
-            if (isSame) {
-                hudNotification = "Already playing best source for ${lang ?: "this audio"}"
+        // Case 2: A language chosen from source metadata.
+        val target = choice.targetStream ?: return
+        val lang = choice.targetLanguage ?: return
+        val pseudo = lang.equals("Dual Audio", true) || lang.equals("Multi Audio", true)
+        val pretty = LanguageNames.displayName(lang) ?: lang
+        preferredAudioLanguage = lang
+        autoDowngraded = false
+        audioAppliedFor = null
+
+        val actual = tracks.selectedAudioLanguage()
+        val targetCanonical = LanguageNames.canonical(lang) ?: lang
+
+        // 2a. The container already has a matching embedded track. Select it
+        // immediately; do not switch source just because another source has a
+        // nicer poster/score. This is the common "file is Telugu+Hindi" case.
+        val embedded = if (pseudo) null else tracks.findAudioTrack(lang)
+        if (embedded != null) {
+            applyAudioChoice(embedded.first.mediaTrackGroup, embedded.second)
+            audioAppliedFor = "${currentStream.failKey()}|$lang"
+            hudNotification = "Audio: $pretty"
+            return
+        }
+
+        // 2b. The active track is already that language (e.g. only one track
+        // and it already matches), so there is nothing to change.
+        if (!pseudo && actual != null && actual.equals(targetCanonical, true)) {
+            audioAppliedFor = "${currentStream.failKey()}|$lang"
+            hudNotification = "Audio: $pretty"
+            return
+        }
+
+        val tracksLoaded = tracks.audioTrackRefs().isNotEmpty()
+        val currentIsTarget = target.sameSource(currentStream)
+
+        // 2c. The best source for the language is the one already playing, but
+        // its embedded tracks are clearly another language. The source tag was
+        // wrong; try the next source that advertises this language instead of
+        // staying on the wrong audio or hopping to a random lower-scored file.
+        if (currentIsTarget) {
+            val multipleTracks = tracks.audioTrackRefs().size > 1
+            val clearlyDifferent = multipleTracks && actual != null && !actual.equals(targetCanonical, true)
+            if (!pseudo && clearlyDifferent) {
+                val next = allStreams.audioCandidates(lang, networkKbps)
+                    .firstOrNull {
+                        !it.sameSource(currentStream) &&
+                            it.failKey() !in failedStreamKeys &&
+                            (it.infoHash.isNullOrBlank() || !torrentEngine.isKnownDead(it.infoHash!!))
+                    }
+                if (next != null) {
+                    failedStreamKeys.add(currentStream.failKey())
+                    autoSwitches = 0
+                    savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+                    hasStartedPlaying = false
+                    hudNotification = "Switching to another $pretty source…"
+                    currentStream = next
+                    return
+                }
+                preferredAudioLanguage = null
+                hudNotification = "$pretty audio is not available in this source"
                 return
             }
-
-            savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
-            isAutoAdaptive = false
-            autoDowngraded = false
-            hasStartedPlaying = false
-            val q = target.qualityLabel.ifEmpty { "HD" }
-            val seeds = if (target.seeders > 0) " · ${target.seeders} seeds" else ""
-            hudNotification = "Switching to ${lang ?: "selected"} audio · $q$seeds"
-            currentStream = target
+            if (!tracksLoaded) {
+                // Tracks have not arrived yet; the auto-select effect runs as
+                // soon as they do.
+                return
+            }
+            // Single/untagged track: accept it as the source's audio, which is
+            // all the information available. Do not pretend anything changed.
+            audioAppliedFor = "${currentStream.failKey()}|$lang"
+            hudNotification = "Audio: $pretty"
+            return
         }
+
+        // 2d. Switch to the best source that genuinely advertises the language.
+        // Auto/failover stays enabled so a dead source can recover to another
+        // source of the same language.
+        autoSwitches = 0
+        savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+        hasStartedPlaying = false
+        val q = target.qualityLabel.ifEmpty { "HD" }
+        val seeds = if (target.seeders > 0) " · ${target.seeders} seeds" else ""
+        hudNotification = "Switching to $pretty audio · $q$seeds"
+        currentStream = target
     }
 
     fun chooseSubtitle(index: Int) {
@@ -904,30 +1201,31 @@ fun PlayerScreen(
     }
 
     fun chooseQuality(index: Int) {
-        val displayCandidates = if (allStreams.isNotEmpty()) allStreams else listOf(currentStream)
         if (index == 0) {
             isAutoAdaptive = true
             autoDowngraded = false
-            hasStartedPlaying = false
-            hudNotification = "Quality: Auto (Adaptive)"
-            val best = displayCandidates.firstOrNull()
-            if (best != null && (best.infoHash != currentStream.infoHash || best.url != currentStream.url)) {
+            autoSwitches = 0
+            val best = autoBest
+            if (best != null && !best.sameSource(currentStream)) {
                 savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+                hasStartedPlaying = false
+                hudNotification = "Quality: Auto · ${best.qualityLabel.ifEmpty { "best source" }} for ${networkProfile.label()}"
                 currentStream = best
+            } else {
+                hudNotification = "Quality: Auto (Adaptive)"
             }
         } else {
-            val chosen = displayCandidates.getOrNull(index - 1)
+            val chosen = qualityCandidates.getOrNull(index - 1)
             if (chosen != null) {
                 isAutoAdaptive = false
                 autoDowngraded = true
-                hasStartedPlaying = false
-                val isSame = (chosen.infoHash != null && chosen.infoHash == currentStream.infoHash) ||
-                    (chosen.url != null && chosen.url == currentStream.url)
-                if (isSame) {
+                autoSwitches = 0
+                if (chosen.sameSource(currentStream)) {
                     hudNotification = "Quality locked to ${chosen.qualityLabel.ifEmpty { "current source" }}"
                     return
                 }
                 savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+                hasStartedPlaying = false
                 val q = chosen.qualityLabel.ifEmpty { "selected source" }
                 val seeds = if (chosen.seeders > 0) " · ${chosen.seeders} seeds" else ""
                 hudNotification = "Switching quality to $q$seeds"
@@ -946,7 +1244,15 @@ fun PlayerScreen(
                     exoPlayer.play()
                 }
             }
-            Control.Audio -> { panel = Panel.Audio; panelIndex = audioChoices.indexOfFirst { it.selected }.coerceAtLeast(0) }
+            Control.Audio -> {
+                panel = Panel.Audio
+                // Prefer the embedded track that is actually playing; the
+                // source-level language chip can also be selected.
+                panelIndex = audioChoices.indexOfFirst { it.group != null && it.selected }
+                    .takeIf { it >= 0 }
+                    ?: audioChoices.indexOfFirst { it.selected }
+                if (panelIndex < 0) panelIndex = 0
+            }
             Control.Subtitles -> { panel = Panel.Subtitles; panelIndex = subtitleChoices.indexOfFirst { it.selected }.coerceAtLeast(0) }
             Control.Quality -> { panel = Panel.Quality; panelIndex = qualityChoices.indexOfFirst { it.selected }.coerceAtLeast(0) }
             Control.Speed -> { panel = Panel.Speed; panelIndex = SPEEDS.indexOfFirst { it == speed }.coerceAtLeast(0) }
@@ -1806,10 +2112,10 @@ private fun trackChoices(tracks: Tracks, type: Int, fallback: String): List<Trac
             if (!runCatching { group.isTrackSupported(i) }.getOrDefault(true)) continue
             val format = group.getTrackFormat(i)
             val label = format.label?.takeIf { it.isNotBlank() }
-                ?: format.language?.uppercase()
+                ?: LanguageNames.displayName(format.language)
                 ?: "$fallback ${out.size + 1}"
             val detail = listOfNotNull(
-                format.language?.let { langName(it) },
+                format.language?.let { LanguageNames.displayName(it) ?: it.uppercase() },
                 format.channelCount.takeIf { type == C.TRACK_TYPE_AUDIO && it > 0 }?.let { "${it} ch" },
                 format.codecs?.split('.')?.firstOrNull()?.uppercase(),
             ).distinct().joinToString(" · ").takeIf { it.isNotBlank() }
@@ -1819,6 +2125,8 @@ private fun trackChoices(tracks: Tracks, type: Int, fallback: String): List<Trac
                 group = group.mediaTrackGroup,
                 index = i,
                 selected = runCatching { group.isTrackSelected(i) }.getOrDefault(false),
+                targetLanguage = LanguageNames.canonical(format.language)
+                    ?: LanguageNames.fromLabel(format.label),
             )
         }
     }
@@ -1949,19 +2257,19 @@ private fun DeckPill(
     }
 }
 
-private fun audioLabel(choices: List<TrackChoice>): String =
-    choices.firstOrNull { it.selected }?.label ?: "Default"
-
-private fun subtitleLabel(choices: List<TrackChoice>): String =
-    choices.firstOrNull { it.selected }?.label ?: "Off"
-
 /** Compact current-audio name for the control deck ("English", "Hindi", "Default"). */
 private fun shortAudio(choices: List<TrackChoice>, preferred: String?): String {
-    val picked = choices.firstOrNull { it.selected }?.label
-        ?: preferred?.let { langName(it) }
+    // Prefer the embedded track that is actually selected; a source-level chip
+    // can be highlighted in parallel, but the container is the ground truth.
+    val picked = choices.firstOrNull { it.group != null && it.selected }?.label
+        ?: choices.firstOrNull { it.selected }?.label
+        ?: preferred?.let { LanguageNames.displayName(it) }
         ?: "Default"
     return picked.take(12)
 }
+
+private fun subtitleLabel(choices: List<TrackChoice>): String =
+    choices.firstOrNull { it.selected }?.label ?: "Off"
 
 /** Compact subtitle state ("Off", "English"). */
 private fun shortSubtitle(choices: List<TrackChoice>): String {
@@ -2039,30 +2347,6 @@ private fun videoBadge(
 private fun trimSpeed(value: Float): String =
     if (value == value.toInt().toFloat()) "${value.toInt()}.0" else value.toString()
 
-private fun langName(code: String): String = when (code.lowercase()) {
-    "en", "eng" -> "English"
-    "hi", "hin" -> "Hindi"
-    "ta", "tam" -> "Tamil"
-    "te", "tel" -> "Telugu"
-    "ml", "mal" -> "Malayalam"
-    "kn", "kan" -> "Kannada"
-    "bn", "ben" -> "Bengali"
-    "mr", "mar" -> "Marathi"
-    "pa", "pan" -> "Punjabi"
-    "gu", "guj" -> "Gujarati"
-    "es", "spa" -> "Spanish"
-    "fr", "fre", "fra" -> "French"
-    "de", "ger", "deu" -> "German"
-    "it", "ita" -> "Italian"
-    "ja", "jpn" -> "Japanese"
-    "ko", "kor" -> "Korean"
-    "zh", "chi", "zho" -> "Chinese"
-    "ru", "rus" -> "Russian"
-    "ar", "ara" -> "Arabic"
-    "pt", "por" -> "Portuguese"
-    "tr", "tur" -> "Turkish"
-    else -> code.uppercase()
-}
 
 /**
  * Format a media position/duration as `H:MM:SS` or `MM:SS`.

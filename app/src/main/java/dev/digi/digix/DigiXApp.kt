@@ -10,8 +10,10 @@ import coil.memory.MemoryCache
 import dev.digi.digix.data.AddonClient
 import dev.digi.digix.data.AddonStore
 import dev.digi.digix.data.LibraryStore
+import dev.digi.digix.data.NetworkMonitor
 import dev.digi.digix.data.StorageJanitor
 import dev.digi.digix.data.TorrentEngine
+import dev.digi.digix.data.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,6 +31,12 @@ class DigiXApp : Application(), ImageLoaderFactory {
         private set
     lateinit var libraryStore: LibraryStore
         private set
+    /** Live connection profile measured at launch; read by the player/quality picker. */
+    lateinit var networkMonitor: NetworkMonitor
+        private set
+    /** In-app update channel (GitHub releases + version.json). Read by Settings and UpdateBanner. */
+    lateinit var updateManager: UpdateManager
+        private set
 
     /** Stream requested from outside (digix:// or a launch intent). */
     var deepLinkStream: dev.digi.digix.data.Stream? = null
@@ -40,6 +48,22 @@ class DigiXApp : Application(), ImageLoaderFactory {
         torrentEngine = TorrentEngine()
         addonStore = AddonStore(this)
         libraryStore = LibraryStore(this)
+        networkMonitor = NetworkMonitor(this)
+        updateManager = UpdateManager(this)
+
+        // Measure real internet throughput once at launch (and periodically
+        // after) so playback picks a bitrate the line can actually sustain.
+        // start() launches its own IO coroutine and returns immediately.
+        networkMonitor.start()
+
+        // Quietly look for a newer release shortly after launch. UpdateManager
+        // throttles auto-checks (6 h, persisted across launches), ignores
+        // failures silently, and never blocks startup. A manual "Check" in
+        // Settings bypasses the throttle.
+        appScope.launch {
+            delay(3_500)
+            runCatching { updateManager.checkForUpdate() }
+        }
 
         // First sweep after start: clears residue from the previous session, then
         // settles into a slow periodic pass so a long binge never fills the box.

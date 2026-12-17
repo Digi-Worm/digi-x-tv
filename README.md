@@ -57,20 +57,47 @@ another source, and loops forever. This build probes the file's leading bytes
 for a real container magic number, forces a recheck when they are zero, and the
 range server refuses to serve an all-zero head.
 
-**2. Park, don't pause.**
+**2. Audio selection is track-first and language-strict.**
+The audio panel combines source-level language chips (which pick the best source
+that genuinely advertises that language, ranked for the measured connection)
+with the actual embedded tracks of the file. Choosing a language first tries the
+matching embedded track in the current container; if the file has several
+tracks and none match, the player moves to the next source that advertises the
+language instead of staying on the wrong track. A selected embedded track is
+never reverted by the auto-selection ticker. Unknown/untagged single-track files
+are accepted as advertised; missing "English" audio is no longer invented for
+releases that carry no language tag.
+
+**3. Quality follows the measured internet speed.**
+`NetworkMonitor` runs a small Cloudflare throughput probe at launch and every
+10 minutes, and also reads Android's link-bandwidth estimate as a conservative
+fallback. Stream scoring penalises sources whose estimated bitrate does not fit
+~72% of the measured download speed, so a 10 Mbps line starts on 1080p/720p
+instead of buffering a 4K remux. The Quality panel shows the selected bitrate
+and measured speed. Failover keeps the selected audio language, honours a hard
+per-session switch budget, and no longer prefers a "warm" torrent that already
+failed or that the viewer did not choose.
+
+**4. Park, don't pause.**
 A paused torrent can be resumed by the engine's own auto-management, silently
 halving the bandwidth available to the stream the user is actually watching.
 Parking clears the auto-managed flag before pausing, so an abandoned source
 stays abandoned. Verified: a parked payload directory stayed frozen at 4636 KiB
 across 45 s with zero growth.
 
-**3. Protect the live payload.**
+**5. Protect the live payload.**
 The storage sweeper must never delete the file currently being streamed. The
 janitor takes an explicit pin on the active payload directory and skips it.
 
 Stream selection ranks 10-bit HEVC last: on some TV decoders it produces no
 frames at all. All failover paths share one ordering function so a retry cannot
 land on a source the first pass already rejected.
+
+**Dashboard freshness.** `New Releases`, `New Series` and date-sorted
+`Recently Added Movies/Series` sit above the fold. Every background cycle now
+refreshes *all* shelves (language, genre, year and addon rows), not only the
+top four; returning to Home, exiting playback or resuming the app triggers a
+throttled refresh. Year rails are derived from the current date.
 
 ---
 
@@ -79,10 +106,13 @@ land on a source the first pass already rejected.
 Requires JDK 17 and Android SDK platform 34+.
 
 ```
-.\gradlew.bat :app:assembleDebug
+.\gradlew.bat :app:assembleDebug      # local testing
+.\gradlew.bat :app:assembleRelease    # signed release for updates
 ```
 
-Output: `app/build/outputs/apk/debug/app-debug.apk`
+Outputs: `app/build/outputs/apk/debug/app-debug.apk` and
+`app/build/outputs/apk/release/app-release.apk`. Release builds use the
+untracked `keystore.properties`; see [SETUP.md](SETUP.md).
 
 PowerShell prints a misleading `Exit code: 1` even on success. Trust the
 `BUILD SUCCESSFUL` line.
@@ -105,6 +135,16 @@ Everything is sized from the viewport rather than fixed dp, because TV panels
 vary widely in reported density.
 
 ---
+
+## Updates
+
+Builds from v2.2.0 onward check the repo's `version.json` (with GitHub Releases
+as a fallback) at launch and in **Settings → App Updates**, then download the
+release APK and hand it to Android's package installer. The release key lives in
+the untracked `keystore.properties`/`keys/digix-release.keystore`; keep it, or
+future updates will not be installable over the current build. Builds signed
+with a different key (including the old 2.1.0 debug APK) need a one-time
+uninstall; the updater detects the mismatch and points at the release page.
 
 ## Requirements
 

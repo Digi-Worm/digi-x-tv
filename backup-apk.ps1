@@ -9,12 +9,16 @@
 $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
-$apk  = Join-Path $root "app\build\outputs\apk\debug\app-debug.apk"
+# Prefer the signed release APK (the one the in-app updater publishes); fall
+# back to the debug build for local testing.
+$releaseApk = Join-Path $root "app\build\outputs\apk\release\app-release.apk"
+$debugApk   = Join-Path $root "app\build\outputs\apk\debug\app-debug.apk"
+$apk = if (Test-Path $releaseApk) { $releaseApk } elseif (Test-Path $debugApk) { $debugApk } else { $releaseApk }
 $dest = Join-Path $root "backups\apk"
 $KEEP = 4
 
 if (-not (Test-Path $apk)) {
-    throw "APK not found at $apk - run gradlew :app:assembleDebug first."
+    throw "APK not found at $releaseApk or $debugApk - run gradlew :app:assembleRelease (or :app:assembleDebug) first."
 }
 
 # Read versionCode / versionName straight from the built APK so the archive name

@@ -143,6 +143,9 @@ data class Meta(
     val imdbId: String? = null,
     val videos: List<Video>? = null,
     val releaseDate: String? = null,  // ISO8601 or YYYY-MM-DD
+    /** Cinemeta and TMDB send the same date under `released`; both are tolerated. */
+    @kotlinx.serialization.SerialName("released")
+    val releasedDate: String? = null,
     val upcoming: Boolean = false,
     val addonId: String? = null,
     val addonName: String? = null,
@@ -150,7 +153,11 @@ data class Meta(
     val sourceAddon: String? = null,
     /** Catalog type ("movie"/"series") the item came from; addons rarely set this themselves. */
     val sourceType: String? = null,
-)
+) {
+    /** Actual release date when the addon supplies one, under either field name. */
+    val effectiveReleaseDate: String?
+        get() = releaseDate?.takeIf { it.isNotBlank() } ?: releasedDate?.takeIf { it.isNotBlank() }
+}
 
 /** Addons vary on scalars: "43 min", "43", or 43. */
 object LenientIntSerializer : KSerializer<Int?> {
@@ -360,9 +367,41 @@ data class Stream(
         }
 
     /**
-     * Compute a fitness score for Android TV playback based on TV hardware and network capability.
+     * Rough playback bitrate this source will demand, used to match the stream
+     * to the measured internet speed. Resolution sets the base; very large
+     * releases (remuxes) need more headroom than their label alone suggests.
      */
-    fun score(preferFallback: Boolean = false): Double {
+    val estimatedBitrateKbps: Int
+        get() {
+            val base = when (resolution) {
+                2160 -> 18_000
+                1080 -> 7_000
+                720 -> 3_500
+                480 -> 1_800
+                360 -> 1_000
+                240 -> 1_200
+                else -> 5_000
+            }
+            val overhead = when {
+                sizeBytes >= 25_000_000_000L -> 12_000
+                sizeBytes >= 15_000_000_000L -> 7_000
+                sizeBytes >= 8_000_000_000L -> 3_000
+                else -> 0
+            }
+            return base + overhead
+        }
+
+    /**
+     * Compute a fitness score for Android TV playback based on TV hardware and network capability.
+     *
+     * @param preferFallback degraded mode: prefer compact 1080p/720p releases.
+     * @param networkKbps measured (or estimated) usable download bandwidth in
+     *   kbit/s. When supplied, a source whose [estimatedBitrateKbps] does not
+     *   fit the line is pushed below one that does, so a slow connection lands
+     *   on 720p instead of spending 20 seconds buffering a 4K remux. Pass 0 to
+     *   keep the legacy hardware/codec scoring.
+     */
+    fun score(preferFallback: Boolean = false, networkKbps: Int = 0): Double {
         // Unplayable streams (e.g. external browser redirects) must never be auto-selected
         if (url.isNullOrBlank() && infoHash.isNullOrBlank()) return -99999.0
 
@@ -446,6 +485,35 @@ data class Stream(
             else -> s += 0.0                    // unknown codec: no opinion
         }
 
+        // Network fit. This is deliberately applied *after* codec safety so a
+        // decodable 720p source beats an unplayable 10-bit 4K, while two
+        // decodable sources are ordered by what the line can actually carry.
+        // 72% of measured bandwidth leaves headroom for BitTorrent overhead,
+        // other clients on the LAN and swarm variance.
+        if (networkKbps > 0) {
+            val budget = (networkKbps * 0.72f).toInt().coerceAtLeast(1_100)
+            val need = estimatedBitrateKbps
+            when {
+                need <= budget -> {
+                    s += 110.0
+                    // Reward the highest resolution that fits. On a slow line
+                    // this block never runs for 4K, which is the point.
+                    when (res) {
+                        2160 -> s += 140.0
+                        1080 -> s += 40.0
+                        720 -> s += 15.0
+                        else -> s += 0.0
+                    }
+                }
+                // Tight fit: playback may start but will rebuffer. Keep it
+                // below a comfortable source, not below a dead one.
+                need <= budget * 1.35 -> s -= 90.0
+                // Cannot keep up. This is exactly the 4K-remux-on-10Mbps mistake
+                // that caused endless source hopping and black screens.
+                else -> s -= 340.0
+            }
+        }
+
         return s
     }
 
@@ -508,7 +576,10 @@ data class Stream(
             if (LANG_MALAYALAM.containsMatchIn(t)) detected += "Malayalam"
             if (LANG_KANNADA.containsMatchIn(t)) detected += "Kannada"
             if (LANG_BENGALI.containsMatchIn(t)) detected += "Bengali"
+            if (LANG_MARATHI.containsMatchIn(t)) detected += "Marathi"
             if (LANG_PUNJABI.containsMatchIn(t)) detected += "Punjabi"
+            if (LANG_GUJARATI.containsMatchIn(t)) detected += "Gujarati"
+            if (LANG_URDU.containsMatchIn(t)) detected += "Urdu"
             if (LANG_JAPANESE.containsMatchIn(t)) detected += "Japanese"
             if (LANG_KOREAN.containsMatchIn(t)) detected += "Korean"
             if (LANG_SPANISH.containsMatchIn(t)) detected += "Spanish"
@@ -518,32 +589,40 @@ data class Stream(
             if (LANG_PORTUGUESE.containsMatchIn(t)) detected += "Portuguese"
             if (LANG_RUSSIAN.containsMatchIn(t)) detected += "Russian"
 
-            if (t.contains("dual audio") || t.contains("dual-audio") || t.contains("dualaudio")) {
+            // Pseudo-languages are only added when the release actually says
+            // "dual audio"/"multi audio". The old `t.contains("multi")` check
+            // matched "multiplex"/"Multi" in unrelated words and made streams
+            // look like they carried languages they did not.
+            if (DUAL_AUDIO.containsMatchIn(t)) {
                 if (!detected.contains("Dual Audio")) detected += "Dual Audio"
-                if (!detected.contains("Hindi") && (t.contains("hin") || t.contains("bollywood") || t.contains("hindi"))) {
-                    detected += "Hindi"
-                }
             }
-            if (t.contains("multi audio") || t.contains("multi-audio") || t.contains("multiaudio") || t.contains("multi")) {
+            if (MULTI_AUDIO.containsMatchIn(t)) {
                 if (!detected.contains("Multi Audio")) detected += "Multi Audio"
             }
 
-            if (detected.isEmpty()) {
-                detected += "English"
-            }
+            // Do not invent "English" for untagged releases. The old fallback
+            // put an English chip next to a file whose embedded tracks were
+            // Telugu and Hindi, and selecting it could never switch anything.
+            // The player falls back to real container tracks when this is empty.
             return detected.distinct()
         }
 
     fun hasAudio(lang: String): Boolean {
         if (lang.isBlank() || lang.equals("All", ignoreCase = true) || lang.equals("Auto", ignoreCase = true)) return true
+        val detected = audioLanguages
         if (lang.equals("Dual Audio", ignoreCase = true)) {
-            return haystack.contains("dual") || audioLanguages.contains("Dual Audio") || audioLanguages.size >= 2
+            return DUAL_AUDIO.containsMatchIn(haystack) || detected.contains("Dual Audio") ||
+                detected.count { it != "Multi Audio" && it != "Dual Audio" } >= 2
         }
         if (lang.equals("Multi Audio", ignoreCase = true)) {
-            return haystack.contains("multi") || audioLanguages.contains("Multi Audio") || audioLanguages.size >= 3
+            return MULTI_AUDIO.containsMatchIn(haystack) || detected.contains("Multi Audio") ||
+                detected.count { it != "Multi Audio" && it != "Dual Audio" } >= 3
         }
-        if (audioLanguages.any { it.equals(lang, ignoreCase = true) }) return true
-        if (lang.equals("English", ignoreCase = true) && audioLanguages.isEmpty()) return true
+        val target = LanguageNames.canonical(lang) ?: lang.trim()
+        if (detected.any { it.equals(target, ignoreCase = true) || LanguageNames.canonical(it)?.equals(target, true) == true }) {
+            return true
+        }
+        if (target.equals("English", ignoreCase = true) && detected.isEmpty()) return true
         return false
     }
 
@@ -567,7 +646,12 @@ data class Stream(
         private val LANG_MALAYALAM = Regex("""\b(malayalam|mal)\b""")
         private val LANG_KANNADA = Regex("""\b(kannada|kan)\b""")
         private val LANG_BENGALI = Regex("""\b(bengali|ben|bangla)\b""")
+        private val LANG_MARATHI = Regex("""\b(marathi|mar)\b""")
         private val LANG_PUNJABI = Regex("""\b(punjabi|pan)\b""")
+        private val LANG_GUJARATI = Regex("""\b(gujarati|guj)\b""")
+        private val LANG_URDU = Regex("""\b(urdu|urd)\b""")
+        private val DUAL_AUDIO = Regex("""\bdual(?:[\s-]?audio)?\b""")
+        private val MULTI_AUDIO = Regex("""\bmulti(?:[\s-]?audio)?\b""")
         private val LANG_JAPANESE = Regex("""\b(japanese|jap|jpn|anime)\b""")
         private val LANG_KOREAN = Regex("""\b(korean|kor|kdrama)\b""")
         private val LANG_SPANISH = Regex("""\b(spanish|spa|latino|castellano)\b""")
@@ -587,25 +671,75 @@ fun List<Stream>.availableAudioLanguages(): List<String> {
     }
     val priority = listOf(
         "English", "Hindi", "Tamil", "Telugu", "Dual Audio", "Multi Audio",
-        "Malayalam", "Kannada", "Japanese", "Korean", "Spanish", "French",
-        "German", "Italian", "Portuguese", "Russian"
+        "Malayalam", "Kannada", "Marathi", "Bengali", "Punjabi", "Gujarati",
+        "Urdu", "Japanese", "Korean", "Spanish", "French", "German",
+        "Italian", "Portuguese", "Russian"
     )
     return detected.sortedWith(compareBy({ val idx = priority.indexOf(it); if (idx >= 0) idx else 99 }, { it }))
 }
 
-/** Find the stream offering the highest video quality & best performance for a target audio language */
-fun List<Stream>.findBestForAudio(language: String): Stream? {
-    val playable = filter { (!it.url.isNullOrBlank() && it.url.startsWith("http", ignoreCase = true)) || !it.infoHash.isNullOrBlank() }
-    val candidates = if (playable.isNotEmpty()) playable else this
+private fun List<Stream>.playableSources(): List<Stream> =
+    filter { (!it.url.isNullOrBlank() && it.url.startsWith("http", ignoreCase = true)) || !it.infoHash.isNullOrBlank() }
+        .ifEmpty { this }
+
+/**
+ * Rank sources for playback: decodable first, then score for the measured
+ * connection. Every path that picks or fails over a source uses this ordering
+ * so a retry can never land on a 10-bit file the first pass rejected.
+ */
+fun List<Stream>.rankForPlayback(
+    networkKbps: Int = 0,
+    preferFallback: Boolean = false,
+): List<Stream> = playableSources().sortedWith(
+    compareByDescending<Stream> { !it.isTenBit }
+        .thenByDescending { it.score(preferFallback = preferFallback, networkKbps = networkKbps) }
+)
+
+/**
+ * Find the best source for a target audio language.
+ *
+ * Returns null when no source actually advertises [language]. The old version
+ * quietly returned the highest-scored stream anyway, so choosing Hindi when
+ * only Telugu sources existed switched the viewer to a Telugu file and looked
+ * exactly like "audio selection does nothing".
+ */
+fun List<Stream>.findBestForAudio(
+    language: String,
+    networkKbps: Int = 0,
+    preferFallback: Boolean = false,
+): Stream? {
+    val candidates = playableSources()
     if (candidates.isEmpty()) return null
-    if (language.isBlank() || language.equals("All", ignoreCase = true) || language.equals("Auto", ignoreCase = true)) {
-        return candidates.maxByOrNull { it.score(preferFallback = false) } ?: candidates.firstOrNull()
+    val auto = language.isBlank() || language.equals("All", ignoreCase = true) || language.equals("Auto", ignoreCase = true)
+    val matching = if (auto) candidates else candidates.filter { it.hasAudio(language) }
+    if (matching.isEmpty()) return null
+    return matching.sortedWith(
+        compareByDescending<Stream> { !it.isTenBit }
+            .thenByDescending { it.score(preferFallback = preferFallback, networkKbps = networkKbps) }
+    ).firstOrNull()
+}
+
+/**
+ * All sources that advertise [language], best first. Used when the preferred
+ * audio track is missing from the chosen file and the player must try the next
+ * source without falling back to a different language.
+ */
+fun List<Stream>.audioCandidates(
+    language: String?,
+    networkKbps: Int = 0,
+    preferFallback: Boolean = false,
+): List<Stream> {
+    val candidates = playableSources()
+    if (language.isNullOrBlank() || language.equals("All", true) || language.equals("Auto", true)) {
+        return candidates.sortedWith(
+            compareByDescending<Stream> { !it.isTenBit }
+                .thenByDescending { it.score(preferFallback = preferFallback, networkKbps = networkKbps) }
+        )
     }
-    val matching = candidates.filter { it.hasAudio(language) }
-    if (matching.isNotEmpty()) {
-        return matching.maxByOrNull { it.score(preferFallback = false) }
-    }
-    return candidates.maxByOrNull { it.score(preferFallback = false) } ?: candidates.firstOrNull()
+    return candidates.filter { it.hasAudio(language) }.sortedWith(
+        compareByDescending<Stream> { !it.isTenBit }
+            .thenByDescending { it.score(preferFallback = preferFallback, networkKbps = networkKbps) }
+    )
 }
 
 @Serializable

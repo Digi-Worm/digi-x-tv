@@ -33,6 +33,7 @@ release/
 *.jks
 *.keystore
 *.p12
+keystore.properties
 
 # Node tooling, if a JS helper is ever added alongside the Gradle build.
 node_modules/

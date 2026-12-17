@@ -1,0 +1,8 @@
+{
+  "versionName": "2.2.0",
+  "versionCode": 10,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.2.0-b10/DigiX-TV-v2.2.0-b10.apk",
+  "sha256": "c6b16cc6ead433d3cd0dfa49fddac6457b7af1db41784998ea8be356ceaaac4b",
+  "sizeBytes": 39201674,
+  "notes": "Audio selection, speed-aware Auto quality, fewer stream switches, date-sorted Recently Added dashboard, in-app updates."
+}

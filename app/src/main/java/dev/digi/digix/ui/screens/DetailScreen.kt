@@ -43,6 +43,7 @@ import coil.compose.AsyncImage
 import androidx.compose.ui.draw.scale
 import dev.digi.digix.data.availableAudioLanguages
 import dev.digi.digix.data.findBestForAudio
+import dev.digi.digix.data.rankForPlayback
 import dev.digi.digix.data.Stream
 import dev.digi.digix.ui.DetailState
 import androidx.compose.ui.platform.LocalContext
@@ -65,6 +66,8 @@ fun DetailScreen(
     onEpisodeSelect: (dev.digi.digix.data.Video) -> Unit = {},
     resumeMs: Long = 0L,
     onToggleLibrary: (dev.digi.digix.data.Meta) -> Unit = {},
+    /** Keeps the shell's episode auto-play in sync with the chosen audio language. */
+    onAudioLanguageChange: (String) -> Unit = {},
     /** Present only on touch devices: hands the title to a TV instead of playing here. */
     onCastRequest: ((dev.digi.digix.data.CastRequest) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -96,19 +99,32 @@ fun DetailScreen(
     var autoPlayPending by remember { mutableStateOf(false) }
     var selectedAudioLanguage by remember(meta.id) { mutableStateOf("Auto") }
 
-    val availableAudios = remember(state.streams) { state.streams.availableAudioLanguages() }
-    val effectiveStream = remember(state.streams, selectedAudioLanguage) {
-        state.streams.findBestForAudio(selectedAudioLanguage) ?: state.streams.firstOrNull()
-    }
-
     val app = DigiXApp.instance
     val context = LocalContext.current
+    // The measured internet speed decides which source/quality fits. It is
+    // measured in parallel with catalog/stream fetches at launch, so by the
+    // time this screen is visible the profile is normally already real.
+    val networkProfile by app.networkMonitor.profile.collectAsState()
+    val networkKbps = networkProfile.effectiveKbps
+
+    LaunchedEffect(Unit) {
+        // A stale probe from a previous network (Wi-Fi changed, hotspot) should
+        // not choose the quality for this playback.
+        app.networkMonitor.refreshIfStale()
+    }
+
+    val availableAudios = remember(state.streams) { state.streams.availableAudioLanguages() }
+    val effectiveStream = remember(state.streams, selectedAudioLanguage, networkKbps) {
+        state.streams.findBestForAudio(selectedAudioLanguage, networkKbps)
+            ?: state.streams.firstOrNull()
+    }
+
     // Warm every plausible first choice in parallel so pressing Play only has to
     // wait for the swarm, not for magnets to be queued one after another.
-    LaunchedEffect(state.streams, effectiveStream) {
+    LaunchedEffect(state.streams, effectiveStream, networkKbps) {
         val targets = listOfNotNull(effectiveStream) + state.streams
+            .rankForPlayback(networkKbps)
             .filter { !it.infoHash.isNullOrBlank() }
-            .sortedByDescending { it.score(preferFallback = false) }
         val topToPrewarm = targets.distinctBy { it.infoHash }.take(2)
         withContext(Dispatchers.IO) {
             topToPrewarm.map { s ->
@@ -237,16 +253,22 @@ fun DetailScreen(
                             AudioFilterChip(
                                 label = "Auto (Best Quality)",
                                 isSelected = selectedAudioLanguage == "Auto",
-                                onClick = { selectedAudioLanguage = "Auto" },
+                                onClick = {
+                                    selectedAudioLanguage = "Auto"
+                                    onAudioLanguageChange("Auto")
+                                },
                             )
                         }
                         items(availableAudios, key = { "audio-$it" }) { lang ->
-                            val bestForLang = state.streams.findBestForAudio(lang)
+                            val bestForLang = state.streams.findBestForAudio(lang, networkKbps)
                             val q = bestForLang?.qualityLabel?.takeIf { it.isNotBlank() } ?: "HD"
                             AudioFilterChip(
                                 label = "$lang ($q)",
                                 isSelected = selectedAudioLanguage == lang,
-                                onClick = { selectedAudioLanguage = lang },
+                                onClick = {
+                                    selectedAudioLanguage = lang
+                                    onAudioLanguageChange(lang)
+                                },
                             )
                         }
                     }
