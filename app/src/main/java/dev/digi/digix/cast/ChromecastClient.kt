@@ -34,9 +34,10 @@ import javax.net.ssl.X509TrustManager
  *  - `LOAD` on the media namespace against that transportId starts playback.
  *
  * The receiver is a *dumb player*: it only accepts a URL it can fetch itself.
- * It supports MP4/WebM/HLS/DASH and **not** Matroska (`.mkv`), which is what
- * most torrent releases are. [isProbablyPlayable] encodes that limitation so
- * callers can fail with a real explanation rather than a silent no-op.
+ * Modern Cast receivers (Chromecast with Google TV / TCL Mediashell) also play
+ * Matroska, so MKV URLs and phone-served torrents are sent rather than rejected.
+ * Legacy Cast hardware may still refuse MKV; callers then fall back to a Digi X
+ * TV receiver or explain the limit instead of leaving a black screen.
  *
  * Nothing here is authenticated: Cast devices accept any sender on the LAN by
  * design, so this cannot be worse than the receiver's own model.
@@ -448,9 +449,11 @@ class ChromecastClient(
             return when {
                 path.endsWith(".mp4") || path.endsWith(".m4v") -> "video/mp4"
                 path.endsWith(".webm") -> "video/webm"
+                path.endsWith(".mkv") -> "video/x-matroska"
+                path.endsWith(".mov") -> "video/quicktime"
+                path.endsWith(".ts") -> "video/mp2t"
                 path.endsWith(".m3u8") -> "application/x-mpegURL"
                 path.endsWith(".mpd") -> "application/dash+xml"
-                path.endsWith(".mkv") -> null
                 path.endsWith(".avi") || path.endsWith(".wmv") || path.endsWith(".flv") -> null
                 // A URL with no extension is usually a signed CDN link; MP4 is
                 // the safest guess and the receiver falls back gracefully.
@@ -464,8 +467,8 @@ class ChromecastClient(
          */
         fun unsupportedReason(url: String): String? =
             if (contentTypeFor(url) == null) {
-                "Chromecast can't play this file type (it only supports MP4 and WebM). " +
-                    "Pick an MP4 source, or cast to a TV running Digi X TV instead."
+                "Chromecast can't play this file type. MP4, WebM, MKV, HLS and DASH work; " +
+                    "for other containers install Digi X TV on the TV."
             } else null
 
         // --- protobuf -----------------------------------------------------

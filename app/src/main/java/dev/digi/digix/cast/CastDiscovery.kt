@@ -611,6 +611,9 @@ class CastDiscovery(private val context: Context) {
         candidates
     }.getOrDefault(emptyList())
 
+    /** LAN IPv4 phones/TVs should use to reach a phone-hosted torrent stream. */
+    fun localIpv4Address(): String? = findLocalIpv4()
+
     /** Local IPv4, preferring Wi-Fi then Ethernet - same policy as the receiver. */
     private fun findLocalIpv4(): String? = localIpv4Pairs().let { candidates ->
         (candidates.firstOrNull { it.first.startsWith("wlan") }

@@ -642,6 +642,21 @@ class TorrentEngine : AlertListener {
         if (port == 0) null else "http://127.0.0.1:$port/${playableFileIdx ?: fileIdx}"
 
     /**
+     * URL for a Chromecast/another LAN device. The range server binds the
+     * wildcard address (ServerSocket(0)), so the only difference from [urlFor]
+     * is the host. Used when the phone itself serves a torrent to a TV that has
+     * no Digi X TV receiver installed.
+     */
+    fun lanUrlFor(host: String, fileIdx: Int = 0): String? {
+        if (port == 0 || host.isBlank()) return null
+        val h = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        return "http://$h:$port/${playableFileIdx ?: fileIdx}"
+    }
+
+    /** File name of the feature currently being served (for container sniffing). */
+    fun playableFileName(): String? = multiFile.getOrNull(playableFileIdx ?: 0)
+
+    /**
      * Pick the file that is actually the movie/episode inside a torrent.
      *
      * A magnet's `so=` / file index is only a hint and is frequently stale or

@@ -194,9 +194,10 @@ fun CastSheet(
                     // the picker never looks broken: this app's own receiver
                     // (_digixtv._tcp.) plus Google Cast (_googlecast._tcp.).
                     // AirPlay has no public sender protocol and is not queried.
-                    text = "Finds TVs running Digi X TV and Chromecast / Google Cast " +
-                        "devices. Digi X TV rows can play torrents and any source; " +
-                        "Chromecast rows play direct MP4/WebM links. AirPlay is not supported.",
+                    text = "Finds Digi X TV and Chromecast / Google Cast devices. Digi X TV " +
+                        "rows play torrents on the TV itself. Chromecast rows play direct " +
+                        "links, and if the TV has no Digi X TV the phone streams torrents " +
+                        "to it — keep the phone on Wi-Fi and awake. AirPlay is not supported.",
                     color = MutedDim,
                     fontSize = m.f(11f),
                     lineHeight = m.f(16f),
@@ -353,9 +354,10 @@ private fun ScanningHint(m: UiMetrics) {
         // The app scans the local subnet directly as well as using mDNS, so a
         // same-subnet TV should appear within a couple of seconds.
         text = "Both devices must be on the same Wi-Fi. Allow Nearby devices / " +
-            "Local network when Android asks. For torrents, open Digi X TV on the TV " +
-            "and pick its Digi X TV row; Chromecast rows only play direct MP4/WebM " +
-            "links. If the TV still never appears, enter its IP below.",
+            "Local network when Android asks. For a TV with Digi X TV installed, pick " +
+            "its Digi X TV row (plays torrents on the TV itself). For a TV with only " +
+            "Chromecast, pick its Chromecast row; the phone streams the torrent while " +
+            "you watch. If the TV still never appears, enter its IP below.",
         color = Muted,
         fontSize = m.f(11f),
         lineHeight = m.f(16f),
@@ -413,8 +415,8 @@ private fun DeviceRow(
                 // Say which protocol the row speaks. They behave differently: a
                 // Digi X TV keeps playing on its own, a Chromecast needs the
                 // phone to keep serving the file.
-                text = if (target.kind == CastKind.CHROMECAST) "Chromecast · direct MP4/WebM only"
-                else "Digi X TV · torrents & any source",
+                text = if (target.kind == CastKind.CHROMECAST) "Chromecast · direct links + phone-served torrents"
+                else "Digi X TV · plays torrents on the TV",
                 color = MutedDim,
                 fontSize = m.f(10f),
                 maxLines = 1,

@@ -1,8 +1,8 @@
 {
-  "versionName": "2.3.2",
-  "versionCode": 31,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.2-b31/DigiX-TV-v2.3.2-b31.apk",
-  "sha256": "4763dcf0c73e5752b6bb92626fa068d147352afa12a94f784aefaae42c6a621d",
-  "sizeBytes": 39234790,
-  "notes": "Cast scan reliability: 900 ms probes, call timeout, default-port retry, 128-way concurrency. Installs in place over build 29/30."
+  "versionName": "2.4.0",
+  "versionCode": 32,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.0-b32/DigiX-TV-v2.4.0-b32.apk",
+  "sha256": "ec52e804339332d91d26ad2260e609778700ebd4c54095ce3349157991cb2ce8",
+  "sizeBytes": 39236898,
+  "notes": "Cast to any Chromecast TV even without Digi X TV installed: the phone serves the torrent over LAN. Direct MKV supported; cast fixes from build 30/31 included. Installs in place."
 }

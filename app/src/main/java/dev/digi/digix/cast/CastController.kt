@@ -2,10 +2,12 @@ package dev.digi.digix.cast
 
 import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.digi.digix.DigiXApp
 import dev.digi.digix.data.CastKind
 import dev.digi.digix.data.CastRequest
 import dev.digi.digix.data.CastTarget
@@ -15,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Phone-side casting state: what the user is watching, which TV they picked,
@@ -63,6 +66,12 @@ class CastController(private val context: Context) {
      * torn down.
      */
     private var chromecast: ChromecastClient? = null
+
+    /**
+     * Held while the phone serves a torrent to a Chromecast. Without it the CPU
+     * (and with it the range server) can sleep while the viewer watches the TV.
+     */
+    private var serveWakeLock: PowerManager.WakeLock? = null
 
     /**
      * Prepare to cast [request]. Opens the picker rather than casting straight
@@ -117,56 +126,84 @@ class CastController(private val context: Context) {
     fun castTo(target: CastTarget) {
         val request = pending ?: return
         android.util.Log.i("CastController", "castTo ${target.name} (${target.kind}) ${target.host}:${target.port}")
-
-        // A torrent (or MKV/AVI, anything not web-playable) cannot be fetched
-        // by a Chromecast. Many TVs expose BOTH a Chromecast endpoint and a
-        // Digi X TV receiver at the same IP; in that case silently route the
-        // request to the Digi X TV app instead of failing because the viewer
-        // happened to tap the Chromecast row.
-        if (target.kind == CastKind.CHROMECAST && needsDigiReceiver(request)) {
-            val known = discovery.findDigiPeer(target.host)
-            if (known != null) {
-                android.util.Log.i("CastController", "routing to Digi X TV peer ${known.name} for non-web source")
-                sendToDigi(known, request)
-                return
-            }
-            busy = true
-            error = null
-            scope.launch {
-                val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
-                if (digi != null) {
-                    android.util.Log.i("CastController", "discovered Digi X TV peer at ${target.host}; routing")
-                    val ok = discovery.sendCast(digi, request)
-                    busy = false
-                    if (ok) {
-                        castingTo = digi
-                        pending = null
-                        sheetVisible = false
-                    } else {
-                        error = "Couldn't reach ${digi.name}. Check that the TV is on the same Wi-Fi."
-                    }
-                } else {
-                    busy = false
-                    error = "Chromecast can only play direct MP4/WebM links. This source is a " +
-                        "torrent, which a Chromecast can't fetch. Open Digi X TV on the TV and " +
-                        "pick its Digi X TV entry to cast torrents."
-                }
-            }
+        if (target.kind == CastKind.DIGIX) {
+            sendToDigi(target, request)
             return
         }
-
-        if (target.kind == CastKind.CHROMECAST) {
-            castToChromecast(target, request)
-            return
-        }
-        sendToDigi(target, request)
+        castToChromecastTarget(target, request)
     }
 
-    /** True when the Chromecast cannot fetch/play this source itself. */
-    private fun needsDigiReceiver(request: CastRequest): Boolean {
+    /**
+     * Chromecast handling, in preference order:
+     *
+     * 1. Direct web media (MP4/WebM/MKV/HLS/DASH) -> the receiver fetches it.
+     * 2. A torrent on a TV that also runs Digi X TV -> route to that receiver;
+     *    it plays on the TV itself and survives the phone locking.
+     * 3. A torrent on a Chromecast-only TV (no Digi X TV installed/running) ->
+     *    run the torrent on the phone and serve it over LAN to the Chromecast.
+     *    The phone must stay on the same Wi-Fi and awake; that is what makes
+     *    casting work to a TV where our app is not installed.
+     *
+     * Containers a Chromecast cannot decode still fall back to a Digi receiver
+     * if one exists, otherwise the error names the limit.
+     */
+    private fun castToChromecastTarget(target: CastTarget, request: CastRequest) {
         val url = request.url
-        if (url.isNullOrBlank()) return true
-        return ChromecastClient.contentTypeFor(url) == null
+        if (!url.isNullOrBlank()) {
+            val contentType = ChromecastClient.contentTypeFor(url)
+            if (contentType != null) {
+                castUrlToChromecast(target, url, contentType, request)
+            } else {
+                routeToDigiPeerOrError(
+                    target,
+                    request,
+                    "Chromecast can't play this file type. MP4, WebM, MKV, HLS and DASH " +
+                        "work; for other containers install Digi X TV on the TV.",
+                )
+            }
+            return
+        }
+
+        // Torrent: use a Digi X TV receiver at the same address when one is live.
+        val known = discovery.findDigiPeer(target.host)
+        if (known != null) {
+            android.util.Log.i("CastController", "routing torrent to Digi X TV peer ${known.name}")
+            sendToDigi(known, request)
+            return
+        }
+        busy = true
+        error = null
+        scope.launch {
+            val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
+            busy = false
+            if (digi != null) {
+                android.util.Log.i("CastController", "discovered Digi X TV peer at ${target.host}; routing")
+                sendToDigi(digi, request)
+            } else {
+                // No Digi X TV receiver: serve the torrent from the phone.
+                castTorrentToChromecast(target, request)
+            }
+        }
+    }
+
+    /** Try a Digi X TV receiver at the same address; otherwise show [message]. */
+    private fun routeToDigiPeerOrError(target: CastTarget, request: CastRequest, message: String) {
+        val known = discovery.findDigiPeer(target.host)
+        if (known != null) {
+            sendToDigi(known, request)
+            return
+        }
+        busy = true
+        error = null
+        scope.launch {
+            val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
+            busy = false
+            if (digi != null) {
+                sendToDigi(digi, request)
+            } else {
+                error = message
+            }
+        }
     }
 
     /** Send a stream descriptor to a Digi X TV receiver. */
@@ -186,34 +223,18 @@ class CastController(private val context: Context) {
         }
     }
 
-    /**
-     * Cast to a real Google Cast device.
-     *
-     * Unlike a Digi X TV, a Chromecast is a dumb player: it fetches the media URL
-     * itself, so the phone has to serve it and stay on the network. It also only
-     * decodes MP4/WebM/HLS/DASH - no Matroska, which is most torrent releases.
-     * Both limits are reported to the user rather than failing silently.
-     */
-    private fun castToChromecast(target: CastTarget, request: CastRequest) {
-        val url = request.url
-        if (url.isNullOrBlank()) {
-            error = "Chromecast can only play a direct MP4/WebM link. This source is a " +
-                "torrent, which a Chromecast can't fetch. Open Digi X TV on the TV and " +
-                "pick its Digi X TV entry to cast torrents, or pick a direct link."
-            return
-        }
-        ChromecastClient.unsupportedReason(url)?.let { reason ->
-            error = reason
-            return
-        }
-        val contentType = ChromecastClient.contentTypeFor(url) ?: "video/mp4"
-
+    /** Cast a direct media URL to a Chromecast receiver. */
+    private fun castUrlToChromecast(
+        target: CastTarget,
+        url: String,
+        contentType: String,
+        request: CastRequest,
+    ) {
         busy = true
         error = null
         scope.launch {
             val client = ChromecastClient(target.host, target.port)
-            val connected = client.connect()
-            if (!connected) {
+            if (!client.connect()) {
                 client.close()
                 busy = false
                 error = "Couldn't connect to ${target.name}. Check the TV is on and on " +
@@ -233,12 +254,118 @@ class CastController(private val context: Context) {
                 castingTo = target
                 pending = null
                 sheetVisible = false
+                acquireServeWakeLock()
             } else {
                 client.close()
-                error = "${target.name} refused to play this video. Chromecast only " +
-                    "accepts MP4 and WebM."
+                error = "${target.name} couldn't play this stream. If the TV has Digi X TV " +
+                    "installed, pick its Digi X TV row; otherwise try an MP4/WebM/MKV source."
             }
         }
+    }
+
+    /**
+     * Run the torrent on the phone and hand the Chromecast a LAN URL served by
+     * the phone's torrent range server. Used when the TV has no Digi X TV app.
+     */
+    private fun castTorrentToChromecast(target: CastTarget, request: CastRequest) {
+        val hash = request.infoHash
+        if (hash.isNullOrBlank()) {
+            busy = false
+            error = "This source has no playable stream on the phone."
+            return
+        }
+        val host = discovery.localIpv4Address()
+        if (host.isNullOrBlank()) {
+            busy = false
+            error = "Connect the phone to the same Wi-Fi as the TV so it can stream the " +
+                "torrent to the Chromecast."
+            return
+        }
+        val engine = DigiXApp.instance.torrentEngine
+        busy = true
+        error = null
+        scope.launch {
+            val opened = runCatching {
+                withContext(Dispatchers.IO) {
+                    engine.open(
+                        infoHash = hash,
+                        trackers = request.trackers,
+                        saveDir = File(context.filesDir, "torrents").apply { mkdirs() },
+                        fileIdx = request.fileIdx,
+                    )
+                }
+            }.getOrDefault(false)
+            if (!opened) {
+                busy = false
+                error = "Couldn't start this torrent on the phone. Check the connection and " +
+                    "try again, or pick a source that the TV can fetch directly."
+                return@launch
+            }
+
+            val fileName = engine.playableFileName()
+            val contentType = fileName?.let { ChromecastClient.contentTypeFor(it) }
+            if (contentType == null) {
+                busy = false
+                error = "The TV has no Digi X TV receiver and Chromecast can't play " +
+                    "${fileName ?: "this container"}. Install Digi X TV on the TV, or pick " +
+                    "an MP4/WebM/MKV source."
+                return@launch
+            }
+            val localUrl = engine.lanUrlFor(host)
+            if (localUrl == null) {
+                busy = false
+                error = "Couldn't start the phone's local stream server."
+                return@launch
+            }
+            android.util.Log.i(
+                "CastController",
+                "serving torrent from phone $localUrl ($contentType) to Chromecast ${target.host}:${target.port}",
+            )
+            val client = ChromecastClient(target.host, target.port)
+            if (!client.connect()) {
+                client.close()
+                busy = false
+                error = "Couldn't connect to ${target.name}. Check the TV is on and on " +
+                    "the same Wi-Fi."
+                return@launch
+            }
+            val ok = client.play(
+                mediaUrl = localUrl,
+                contentType = contentType,
+                title = request.title,
+                poster = request.poster,
+                positionMs = request.positionMs,
+            )
+            busy = false
+            if (ok) {
+                chromecast = client
+                castingTo = target
+                pending = null
+                sheetVisible = false
+                acquireServeWakeLock()
+            } else {
+                client.close()
+                error = "${target.name} couldn't play this torrent via Chromecast. Install " +
+                    "Digi X TV on the TV for direct torrent playback, or pick another source."
+            }
+        }
+    }
+
+    private fun acquireServeWakeLock() {
+        if (serveWakeLock?.isHeld == true) return
+        runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            serveWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "digix:cast-serve").apply {
+                setReferenceCounted(false)
+                acquire(4L * 60L * 60L * 1000L)
+            }
+        }.onFailure { android.util.Log.w("CastController", "cast wake lock unavailable", it) }
+    }
+
+    private fun releaseServeWakeLock() {
+        val lock = serveWakeLock ?: return
+        serveWakeLock = null
+        runCatching { if (lock.isHeld) lock.release() }
     }
 
     /**
@@ -247,7 +374,7 @@ class CastController(private val context: Context) {
      * directly.
      */
     fun castToAddress(rawHost: String) {
-        val request = pending ?: return
+        if (pending == null) return
         val host = normaliseHost(rawHost)
         if (host == null) {
             error = "Enter the TV's address, for example 192.168.1.109"
@@ -273,6 +400,7 @@ class CastController(private val context: Context) {
     fun stopCasting() {
         val target = castingTo
         castingTo = null
+        releaseServeWakeLock()
         chromecast?.let { client ->
             chromecast = null
             scope.launch { client.stop() }

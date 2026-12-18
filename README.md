@@ -151,7 +151,7 @@ To publish an update (from build 29 onward):
 1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`, build the
    signed release APK.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` and attach the
-   APK asset (e.g. `DigiX-TV-v2.3.2-b31.apk`).
+   APK asset (e.g. `DigiX-TV-v2.4.0-b32.apk`).
 3. Edit `version.json` at the repo root so `versionCode`, `versionName`,
    `apkUrl` and `notes` match, and push it to `main`.
 4. Installed builds see it on the next launch or manual check; tapping Update
@@ -162,13 +162,14 @@ Android forbids silent self-updates, so the final step is always the system's ow
 "update this app?" prompt. The APK must also be signed with the same key as the
 installed build, and users must allow "install unknown apps" for Digi X TV.
 
-**Bridge release / migration (build 29 → 30).** Build 28 and earlier still read
+**Bridge release / migration (build 29+).** Build 28 and earlier still read
 `update.json` from `xflix-tv/main`, so build 29 is announced there once. Build 29
 was the last build on that channel; from build 29 onward the app reads
 `digi-x-tv/main/version.json`. Build 28 was debug-signed with an old key and
-build 29/30 use the stable release key, so existing build 28 devices must
-uninstall once and install the current release. Once on build 29, every later
-update (including builds 30 and 31, the cast fixes) installs in place automatically.
+build 29+ use the stable release key, so existing build 28 devices must uninstall
+once and install the current release. Once on build 29 or newer, every later
+update (builds 30/31 cast fixes, build 32 phone-served casting) installs in place
+automatically.
 
 ### Why an update could "do nothing"
 
@@ -241,16 +242,21 @@ registered receiver app ID. It speaks Cast v2 over TLS: a 4-byte length-prefixed
 `CastMessage` protobuf, `LAUNCH` of Google's Default Media Receiver (`CC1AD845`),
 then `LOAD` on the returned `transportId`. Verified against real hardware.
 
-A Chromecast is a *dumb player*: it fetches the media URL itself and can only
-decode MP4 and WebM (no Matroska, which is most torrent releases). Two
-consequences, both surfaced in the UI rather than failing silently:
+A Chromecast is a *dumb player*: it fetches the media URL itself. Modern Cast
+receivers (Chromecast with Google TV / TCL Mediashell) also decode Matroska, so
+MP4/WebM/MKV/HLS/DASH URLs are sent directly. If the receiver refuses one, the
+error suggests the Digi X TV row or a different source instead of leaving a
+black screen.
 
-- A source with no direct `url` (pure torrent) is routed to a Digi X TV
-  receiver on the same TV when one is running; if not, it is rejected with an
-  explanation to open Digi X TV on the TV and pick its Digi X TV row.
-- An `.mkv`/`.avi`/`.wmv`/`.flv` URL is routed the same way or rejected before
-  the connection opens, because the receiver would otherwise sit on a black
-  screen.
+**Casting without Digi X TV installed on the TV.** A Chromecast-only TV still
+works: for a torrent, the phone runs the torrent in its own `TorrentEngine`,
+serves it over LAN on the range server (`http://<phone-ip>:<port>/<fileIdx>`),
+and sends that URL to the Chromecast. The phone holds a partial wake lock and
+must stay on the same Wi-Fi while you watch. If the TV also exposes a Digi X TV
+receiver (app installed and running), the same Chromecast row auto-routes to
+that receiver instead, so playback survives the phone leaving. A TV with neither
+Digi X TV nor Chromecast/Google Cast (e.g. only AirPlay/Miracast) cannot be
+driven from this app.
 
 `play()` waits for the receiver's verdict and treats `LOAD_FAILED` or an `IDLE`
 state with an `idleReason` as failure. A well-formed `LOAD` is always *accepted*
