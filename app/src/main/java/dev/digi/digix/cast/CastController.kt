@@ -70,10 +70,18 @@ class CastController(private val context: Context) {
      * silently picking the first responder sends a stream to the wrong room.
      */
     fun begin(request: CastRequest) {
+        android.util.Log.i("CastController", "begin cast: ${request.title}")
         pending = request
         error = null
         sheetVisible = true
         startScanning()
+    }
+
+    /** Open the sheet with an actionable error (e.g. a denied permission). */
+    fun showError(message: String) {
+        pending = null
+        error = message
+        sheetVisible = true
     }
 
     /** Open the picker with no pending media (browse / reconnect). */
@@ -108,10 +116,61 @@ class CastController(private val context: Context) {
     /** Cast to a discovered TV. */
     fun castTo(target: CastTarget) {
         val request = pending ?: return
+        android.util.Log.i("CastController", "castTo ${target.name} (${target.kind}) ${target.host}:${target.port}")
+
+        // A torrent (or MKV/AVI, anything not web-playable) cannot be fetched
+        // by a Chromecast. Many TVs expose BOTH a Chromecast endpoint and a
+        // Digi X TV receiver at the same IP; in that case silently route the
+        // request to the Digi X TV app instead of failing because the viewer
+        // happened to tap the Chromecast row.
+        if (target.kind == CastKind.CHROMECAST && needsDigiReceiver(request)) {
+            val known = discovery.findDigiPeer(target.host)
+            if (known != null) {
+                android.util.Log.i("CastController", "routing to Digi X TV peer ${known.name} for non-web source")
+                sendToDigi(known, request)
+                return
+            }
+            busy = true
+            error = null
+            scope.launch {
+                val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
+                if (digi != null) {
+                    android.util.Log.i("CastController", "discovered Digi X TV peer at ${target.host}; routing")
+                    val ok = discovery.sendCast(digi, request)
+                    busy = false
+                    if (ok) {
+                        castingTo = digi
+                        pending = null
+                        sheetVisible = false
+                    } else {
+                        error = "Couldn't reach ${digi.name}. Check that the TV is on the same Wi-Fi."
+                    }
+                } else {
+                    busy = false
+                    error = "Chromecast can only play direct MP4/WebM links. This source is a " +
+                        "torrent, which a Chromecast can't fetch. Open Digi X TV on the TV and " +
+                        "pick its Digi X TV entry to cast torrents."
+                }
+            }
+            return
+        }
+
         if (target.kind == CastKind.CHROMECAST) {
             castToChromecast(target, request)
             return
         }
+        sendToDigi(target, request)
+    }
+
+    /** True when the Chromecast cannot fetch/play this source itself. */
+    private fun needsDigiReceiver(request: CastRequest): Boolean {
+        val url = request.url
+        if (url.isNullOrBlank()) return true
+        return ChromecastClient.contentTypeFor(url) == null
+    }
+
+    /** Send a stream descriptor to a Digi X TV receiver. */
+    private fun sendToDigi(target: CastTarget, request: CastRequest) {
         busy = true
         error = null
         scope.launch {
@@ -138,9 +197,9 @@ class CastController(private val context: Context) {
     private fun castToChromecast(target: CastTarget, request: CastRequest) {
         val url = request.url
         if (url.isNullOrBlank()) {
-            error = "Chromecast can only play a direct video link. This source is a " +
-                "torrent, which a Chromecast can't fetch. Pick a direct link, or cast " +
-                "to a TV running Digi X TV."
+            error = "Chromecast can only play a direct MP4/WebM link. This source is a " +
+                "torrent, which a Chromecast can't fetch. Open Digi X TV on the TV and " +
+                "pick its Digi X TV entry to cast torrents, or pick a direct link."
             return
         }
         ChromecastClient.unsupportedReason(url)?.let { reason ->
@@ -198,28 +257,15 @@ class CastController(private val context: Context) {
         error = null
         scope.launch {
             val target = discovery.probe(host)
+            busy = false
             if (target == null) {
-                busy = false
                 error = "No TV answered at $host. Check the address and that it is on " +
                     "the same Wi-Fi."
                 return@launch
             }
-            if (target.kind == CastKind.CHROMECAST) {
-                // Hand off rather than duplicating the Cast v2 path; it owns
-                // `busy` and `error` from here.
-                busy = false
-                castToChromecast(target, request)
-                return@launch
-            }
-            val ok = discovery.sendCast(target, request)
-            busy = false
-            if (ok) {
-                castingTo = target
-                pending = null
-                sheetVisible = false
-            } else {
-                error = "Found ${target.name} but it refused the cast."
-            }
+            // Hand off to the normal path: it knows how to route a Chromecast
+            // address that also runs Digi X TV, so manual entry works for both.
+            castTo(target)
         }
     }
 

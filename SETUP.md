@@ -71,12 +71,13 @@ installer. Android only replaces an installed app with an APK signed by the
    Without `keystore.properties` the release build falls back to the local debug
    key (fine for testing, not for publishing).
 
-> **One-time migration (build 28 → build 29):** all deployed devices up to
-> build 28 were signed with the old Windows Android debug key. Build 29 uses the
+> **One-time migration (build 28 → current):** all deployed devices up to build
+> 28 were signed with the old Windows Android debug key. Build 29+ uses the
 > stable release key above, so Android cannot install it over build 28. Build 29
 > is announced through the old `xflix-tv/main/update.json` channel one last time;
-> uninstall the old app once, install build 29, and every later update is
-> delivered automatically from `digi-x-tv/main/version.json`.
+> uninstall the old app once, install the current release (build 30), and every
+> later update is delivered automatically from `digi-x-tv/main/version.json`
+> without uninstalling. Build 29 installs update in place to build 30.
 
 ---
 
@@ -144,14 +145,14 @@ Publishing an in-app update is three steps:
 
 1. Build the signed release APK and compute its SHA-256 + byte size.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` (e.g.
-   `v2.3.0-b29`) with the asset `DigiX-TV-v2.3.0-b29.apk`.
+   `v2.3.1-b30`) with the asset `DigiX-TV-v2.3.1-b30.apk`.
 3. Commit `version.json` at the repo root and push to `main`:
 
    ```json
    {
-     "versionName": "2.3.0",
-     "versionCode": 29,
-     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.0-b29/DigiX-TV-v2.3.0-b29.apk",
+     "versionName": "2.3.1",
+     "versionCode": 30,
+     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.1-b30/DigiX-TV-v2.3.1-b30.apk",
      "sha256": "<64 hex chars>",
      "sizeBytes": 12345678,
      "notes": "Short user-facing release notes"
@@ -174,12 +175,12 @@ to versionCode 29. Build 28 downloads it from there, then build 29 checks
 Edit `app/build.gradle.kts`:
 
 ```kotlin
-versionCode = 30         // always +1
-versionName = "2.3.1"    // semantic
+versionCode = 31         // always +1
+versionName = "2.3.2"    // semantic
 ```
 
 `versionCode` must strictly increase or the TV will refuse the downgrade/upgrade
-depending on direction. The current release is **2.3.0 / build 29**; update
+depending on direction. The current release is **2.3.1 / build 30**; update
 `version.json` to match the new tag and APK in the same commit.
 
 ---
@@ -188,7 +189,7 @@ depending on direction. The current release is **2.3.0 / build 29**; update
 
 ```
 git add -A
-git commit -m "Digi X TV v2.3.0 (versionCode 29): <what changed>"
+git commit -m "Digi X TV v2.3.1 (versionCode 30): <what changed>"
 git push origin main
 ```
 

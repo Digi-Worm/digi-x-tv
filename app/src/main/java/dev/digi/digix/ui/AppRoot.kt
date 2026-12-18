@@ -1,6 +1,12 @@
 package dev.digi.digix.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
@@ -50,6 +56,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -57,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.digi.digix.DigiXApp
 import dev.digi.digix.cast.CastController
+import dev.digi.digix.data.CastRequest
 import dev.digi.digix.data.Stream
 import dev.digi.digix.ui.cast.CastSheet
 import dev.digi.digix.ui.player.PlayerScreen
@@ -320,6 +328,33 @@ private fun AppleHeader(
     }
 }
 
+/**
+ * Runtime permissions cast discovery needs on modern Android.
+ *
+ * Android 17 (API 37) gates all LAN traffic behind ACCESS_LOCAL_NETWORK, and
+ * Android 13+ gates the nearby Wi-Fi/multicast APIs behind NEARBY_WIFI_DEVICES.
+ * Both were declared in the manifest but never requested, so on a stock phone
+ * every probe failed and the picker sat on "Scanning…" forever. Requesting them
+ * right before the cast sheet opens is the least intrusive point: the user has
+ * just expressed intent to cast.
+ */
+private fun missingCastPermissions(context: Context): List<String> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return emptyList()
+    val out = mutableListOf<String>()
+    if (Build.VERSION.SDK_INT >= 37 &&
+        ContextCompat.checkSelfPermission(context, "android.permission.ACCESS_LOCAL_NETWORK") !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+        out += "android.permission.ACCESS_LOCAL_NETWORK"
+    }
+    if (ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+        out += Manifest.permission.NEARBY_WIFI_DEVICES
+    }
+    return out
+}
+
 @Composable
 fun AppRoot(vm: MainViewModel = viewModel()) {
     val app = DigiXApp.instance
@@ -349,6 +384,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     // whatever the TV was showing, because the viewer pressed play on the phone
     // and is now looking at this panel.
     val incomingCast by vm.incomingCast.collectAsStateWithLifecycle()
+    val castStop by vm.castStop.collectAsStateWithLifecycle()
     val castInfo by vm.castInfo.collectAsStateWithLifecycle()
 
     // The received cast is remembered locally: the stream itself is handed to
@@ -369,15 +405,72 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         onDispose { castController?.let { if (!it.sheetVisible) it.discovery.stop() } }
     }
 
+    // Permission gate for LAN discovery. A pending request is held until the
+    // system dialog answers, then scanning starts (or the sheet opens with a
+    // clear explanation instead of spinning forever).
+    var pendingCastRequest by remember { mutableStateOf<CastRequest?>(null) }
+    val castPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val request = pendingCastRequest
+        pendingCastRequest = null
+        val controller = castController ?: return@rememberLauncherForActivityResult
+        if (request == null) return@rememberLauncherForActivityResult
+        if (missingCastPermissions(context).isEmpty()) {
+            controller.begin(request)
+        } else {
+            controller.showError(
+                "Cast needs Nearby devices and Local network access. Allow them for " +
+                    "Digi X TV in Android settings, then tap Cast again."
+            )
+        }
+    }
+    val launchCast: (CastRequest) -> Unit = { request ->
+        val controller = castController
+        if (controller != null) {
+            val missing = missingCastPermissions(context)
+            if (missing.isEmpty()) {
+                controller.begin(request)
+            } else {
+                pendingCastRequest = request
+                runCatching { castPermissionLauncher.launch(missing.toTypedArray()) }
+                    .onFailure {
+                        pendingCastRequest = null
+                        controller.showError(
+                            "Couldn't request Nearby devices / Local network access. " +
+                                "Allow them for Digi X TV in Android settings, then tap Cast again."
+                        )
+                    }
+            }
+        }
+    }
+
+    // A phone cast becomes a first-class playback session. Remember the full
+    // IncomingCast (title, resume point, stream) so the TV shows the phone's
+    // title instead of whatever detail page happened to be open, starts at the
+    // cast resume point, and never falls back to the old title's streams if the
+    // cast source fails.
     LaunchedEffect(incomingCast) {
         val cast = incomingCast ?: return@LaunchedEffect
+        android.util.Log.i("DigiXTV", "incoming cast: ${cast.title}")
+        activeCast = cast
         vm.selectStream(cast.stream)
         playing = cast.stream
         vm.consumeIncomingCast()
     }
+    // Phone pressed Stop in the cast sheet: leave the player. Clearing
+    // incomingCast alone did nothing because it had already been consumed.
+    LaunchedEffect(castStop) {
+        if (castStop > 0 && activeCast != null) {
+            activeCast = null
+            vm.clearStream()
+            playing = null
+        }
+    }
     BackHandler(enabled = playing != null || inDetail) {
         when {
             playing != null -> {
+                activeCast = null
                 vm.clearStream()
                 playing = null
             }
@@ -421,32 +514,44 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
 
     // Player takes full screen
     playing?.let { stream ->
+        val cast = activeCast
         val meta = detail.meta
-        val startMs = meta?.let { progressMap[it.id] } ?: 0L
-        // A cast arrives with its own resume point; local progress only applies
-        // to titles this TV started itself.
-        val castStart = incomingCast?.startPositionMs ?: 0L
-        PlayerScreen(
-            stream = stream,
-            allStreams = detail.streams,
-            torrentEngine = app.torrentEngine,
-            title = listOfNotNull(meta?.name, detail.episodeLabel).joinToString(" · "),
-            startPositionMs = if (castStart > 0) castStart else startMs,
-            onProgress = { pos ->
-                meta?.let { vm.saveProgress(it.id, pos) }
-                vm.publishCastStatus(
-                    title = listOfNotNull(meta?.name, detail.episodeLabel).joinToString(" · "),
-                    positionMs = pos,
-                    durationMs = 0L,
-                    playing = true,
-                )
-            },
-            onEnded = {
-                vm.clearStream()
-                vm.publishCastStatus(null, 0L, 0L, false)
-                playing = null
-            },
-        )
+        // A cast owns its own title, resume point and stream list. Using the
+        // old detail meta here made the TV show the previously open film's
+        // title, and left its streams as failover candidates for a cast source.
+        val localStart = meta?.let { progressMap[it.id] } ?: 0L
+        val playerTitle = cast?.title
+            ?: listOfNotNull(meta?.name, detail.episodeLabel).joinToString(" · ")
+        val playerStream = cast?.stream ?: stream
+        val startMs = cast?.startPositionMs ?: localStart
+        // A fresh key per cast restarts the player even when the same stream is
+        // re-cast with a different resume point.
+        key(cast) {
+            PlayerScreen(
+                stream = playerStream,
+                allStreams = if (cast != null) emptyList() else detail.streams,
+                torrentEngine = app.torrentEngine,
+                title = playerTitle,
+                startPositionMs = startMs,
+                onProgress = { pos ->
+                    if (cast == null) {
+                        meta?.let { vm.saveProgress(it.id, pos) }
+                    }
+                    vm.publishCastStatus(
+                        title = playerTitle,
+                        positionMs = pos,
+                        durationMs = 0L,
+                        playing = true,
+                    )
+                },
+                onEnded = {
+                    activeCast = null
+                    vm.clearStream()
+                    vm.publishCastStatus(null, 0L, 0L, false)
+                    playing = null
+                },
+            )
+        }
         return
     }
 
@@ -470,11 +575,13 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                     DetailScreen(
                         state = detail,
                         onPlay = { stream ->
+                            activeCast = null
                             vm.rememberPlayed(detail.meta)
                             vm.selectStream(stream)
                             playing = stream
                         },
                         onEpisodeSelect = { video ->
+                            activeCast = null
                             vm.rememberPlayed(detail.meta)
                             vm.selectEpisode(video, detailAudioLanguage) { stream ->
                                 vm.selectStream(stream)
@@ -486,7 +593,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                         // Only touch devices get a cast affordance: a TV casting
                         // to itself is meaningless.
                         onCastRequest = if (castController != null) {
-                            { request -> castController!!.begin(request) }
+                            { request -> launchCast(request) }
                         } else null,
                     )
                 } else {

@@ -589,8 +589,8 @@ class CastDiscovery(private val context: Context) {
         }
     }
 
-    /** Local IPv4, preferring Wi-Fi then Ethernet - same policy as the receiver. */
-    private fun findLocalIpv4(): String? = runCatching {
+    /** Every local IPv4 with its interface; used to exclude this device from results. */
+    private fun localIpv4Pairs(): List<Pair<String, String>> = runCatching {
         val candidates = mutableListOf<Pair<String, String>>()
         for (nif in Collections.list(NetworkInterface.getNetworkInterfaces())) {
             if (!nif.isUp || nif.isLoopback) continue
@@ -601,10 +601,22 @@ class CastDiscovery(private val context: Context) {
                 candidates += nif.name to host
             }
         }
+        candidates
+    }.getOrDefault(emptyList())
+
+    /** Local IPv4, preferring Wi-Fi then Ethernet - same policy as the receiver. */
+    private fun findLocalIpv4(): String? = localIpv4Pairs().let { candidates ->
         (candidates.firstOrNull { it.first.startsWith("wlan") }
             ?: candidates.firstOrNull { it.first.startsWith("eth") }
             ?: candidates.firstOrNull())?.second
-    }.getOrNull()
+    }
+
+    /**
+     * NSD discovers the phone's *own* receiver (the app advertises `_digixtv._tcp.`
+     * on every device), which made "samsung SM-S928B" show up as a cast target.
+     * Exclude every local address from the picker.
+     */
+    private fun localIpv4s(): Set<String> = localIpv4Pairs().map { it.second }.toSet()
 
     // --- Resolution --------------------------------------------------------
 
@@ -741,17 +753,40 @@ class CastDiscovery(private val context: Context) {
      * both sources is shown exactly once.
      */
     private fun publish() {
+        val local = localIpv4s()
         val seen = HashSet<String>(byName.size + byAddress.size)
         val list = ArrayList<CastTarget>(byName.size + byAddress.size)
 
         for (target in byName.values) {
+            if (target.host in local) continue
             if (seen.add(key(target))) list.add(target)
         }
         for ((endpoint, target) in byAddress) {
+            if (target.host in local) continue
             if (seen.add(endpoint)) list.add(target)
         }
 
-        _targets.value = list.sortedBy { it.name.lowercase() }
+        // Put real Digi X TV receivers first: they can play torrents and any
+        // codec. Chromecast rows are shown after them and marked as web-media
+        // only, so a viewer casting a torrent is nudged to the right target.
+        _targets.value = list.sortedWith(
+            compareBy<CastTarget> { it.kind != CastKind.DIGIX }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    /** A Digi X TV receiver at [host], if discovery has already seen one. */
+    fun findDigiPeer(host: String): CastTarget? =
+        _targets.value.firstOrNull { it.kind == CastKind.DIGIX && it.host == host }
+
+    /**
+     * Ask [host] directly whether it runs the Digi X TV receiver. Used when the
+     * viewer picked the Chromecast entry of a TV that also runs Digi X TV (a
+     * TCL/Google TV exposes both) but the source is a torrent or MKV the
+     * Chromecast cannot fetch.
+     */
+    suspend fun probeDigiXHost(host: String): CastTarget? = withContext(Dispatchers.IO) {
+        probeDigiX(host, CAST_DEFAULT_PORT)
     }
 
     // --- Manual probe ------------------------------------------------------
@@ -916,10 +951,10 @@ class CastDiscovery(private val context: Context) {
         const val RESTART_GAP_MS = 700L
 
         /** Re-resolve a known name after this, to follow DHCP changes. */
-        const val RESOLVE_TTL_MS = 60_000L
+        const val RESOLVE_TTL_MS = 20_000L
 
         /** Drop a TV that no scan has confirmed for this long. */
-        const val STALE_MS = 90_000L
+        const val STALE_MS = 60_000L
 
         /** How often the /24 is re-probed while the picker is open. */
         const val SCAN_INTERVAL_MS = 8_000L

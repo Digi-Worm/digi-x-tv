@@ -3,9 +3,8 @@ package dev.digi.digix.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.digi.digix.DigiXApp
-import dev.digi.digix.cast.CastReceiverServer
+import dev.digi.digix.cast.CastReceiverHub
 import dev.digi.digix.data.*
-import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -223,11 +222,18 @@ class MainViewModel : ViewModel() {
     // arrives while the user is browsing still starts playback, and a
     // configuration change cannot orphan a bound socket.
 
-    private var castReceiver: CastReceiverServer? = null
-
     private val _incomingCast = MutableStateFlow<IncomingCast?>(null)
     /** Set when a phone asks this TV to play something; cleared on stop. */
     val incomingCast: StateFlow<IncomingCast?> = _incomingCast.asStateFlow()
+
+    /**
+     * Incremented on every phone-initiated `/stop`. The shell watches this so
+     * the stop button in the phone's cast sheet actually tears down playback;
+     * clearing [incomingCast] alone was not enough because the cast had already
+     * been consumed into local player state.
+     */
+    private val _castStop = MutableStateFlow(0)
+    val castStop: StateFlow<Int> = _castStop.asStateFlow()
 
     private val _castInfo = MutableStateFlow<CastInfo?>(null)
     /** Device name / address to show in Settings so a phone can connect manually. */
@@ -237,13 +243,20 @@ class MainViewModel : ViewModel() {
         startCastReceiver()
     }
 
+    /**
+     * Connect the ViewModel to the process-wide receiver hub.
+     *
+     * The socket and NSD registration are owned by [CastReceiverHub] (kept alive
+     * on TVs by CastReceiverService), so closing/switching away from this
+     * Activity no longer makes the TV disappear from phones. This ViewModel
+     * only maps an incoming CastRequest to local playback state.
+     */
     private fun startCastReceiver() {
-        val context = DigiXApp.instance.applicationContext
-        val name = buildDeviceName()
-        val server = CastReceiverServer(
-            context = context,
-            deviceName = name,
-            onCast = { request ->
+        CastReceiverHub.ensureStarted(DigiXApp.instance.applicationContext)
+
+        viewModelScope.launch {
+            CastReceiverHub.incoming.collect { request ->
+                if (request == null) return@collect
                 _incomingCast.value = IncomingCast(
                     // A cast carries the stream *descriptor*; the TV resolves it
                     // itself through its own torrent engine. Sending a URL would
@@ -259,28 +272,29 @@ class MainViewModel : ViewModel() {
                     title = request.title,
                     startPositionMs = request.positionMs,
                 )
-            },
-            onStopCast = { _incomingCast.value = null },
-        )
-        castReceiver = server
-        // NSD and the socket can both fail (port taken, no LAN). That must never
-        // take the app down — the TV simply is not castable from a phone.
-        runCatching { server.start() }
-
+            }
+        }
         viewModelScope.launch {
-            val host = withContext(Dispatchers.IO) { server.localIp }
-            _castInfo.value = CastInfo(name = name, host = host, port = server.port)
+            CastReceiverHub.stopSignal.collect { _castStop.value = it }
+        }
+        viewModelScope.launch {
+            CastReceiverHub.info.collect { info ->
+                if (info != null) {
+                    _castInfo.value = CastInfo(name = info.name, host = info.host, port = info.port)
+                }
+            }
         }
     }
 
     /** Called when the viewer dismisses a cast, so a re-cast replays it. */
     fun consumeIncomingCast() {
         _incomingCast.value = null
+        CastReceiverHub.clearIncoming()
     }
 
     /** Mirrors playback state to the phone's status poll. */
     fun publishCastStatus(title: String?, positionMs: Long, durationMs: Long, playing: Boolean) {
-        castReceiver?.publishStatus(
+        CastReceiverHub.publishStatus(
             CastStatus(
                 deviceName = _castInfo.value?.name ?: "Digi X TV",
                 title = title,
@@ -293,8 +307,8 @@ class MainViewModel : ViewModel() {
 
     override fun onCleared() {
         super.onCleared()
-        runCatching { castReceiver?.stop() }
-        castReceiver = null
+        // The receiver is owned by CastReceiverHub/CastReceiverService on TV, so
+        // tearing down this ViewModel must not take the TV's cast socket with it.
     }
 
     /** Bounds in-flight catalog HTTP calls so the TV's heap and socket pool survive. */
@@ -1173,20 +1187,3 @@ data class CastInfo(
     val port: Int,
 )
 
-/**
- * The name a phone sees in its cast list. Prefers the room/device name the
- * viewer set on the TV, then the model, so two identical boxes are still
- * distinguishable.
- */
-internal fun buildDeviceName(): String {
-    val model = Build.MODEL?.trim().orEmpty()
-    val brand = Build.MANUFACTURER?.trim().orEmpty()
-    val name = when {
-        model.isBlank() -> "Digi X TV"
-        model.startsWith(brand, ignoreCase = true) -> model
-        brand.isBlank() -> model
-        else -> "$brand $model"
-    }
-    return name.replace(Regex("[^A-Za-z0-9 ._-]"), " ").trim().take(40)
-        .ifBlank { "Digi X TV" }
-}

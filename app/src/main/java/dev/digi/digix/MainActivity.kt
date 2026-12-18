@@ -7,6 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.digi.digix.cast.CastReceiverHub
+import dev.digi.digix.cast.CastReceiverService
 import dev.digi.digix.ui.AppRoot
 import dev.digi.digix.ui.theme.DigiXTheme
 
@@ -26,6 +28,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         handleDeepLink(intent)
         requestNotificationPermissionIfNeeded()
+        // On a TV keep the cast receiver alive in a foreground service so phones
+        // can find and cast to this TV even after the viewer presses Home or
+        // closes the app. On phones the receiver stays in-process only.
+        if (CastReceiverHub.isTelevision(this)) CastReceiverService.start(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())

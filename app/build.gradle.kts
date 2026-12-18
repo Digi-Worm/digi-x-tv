@@ -26,12 +26,11 @@ android {
         applicationId = "dev.digi.digix"
         minSdk = 24
         targetSdk = 34
-        // Single source of truth for the build identity. Build 29 is the bridge
-        // release: published through the old xflix-tv update channel so build 28
-        // devices see it, while this build checks the new digi-x-tv channel from
-        // then on.
-        versionCode = 29
-        versionName = "2.3.0"
+        // Build 30: cast fixes (runtime LAN permission, persistent TV receiver,
+        // Chromecast->Digi routing, cast title/stream/stop handling). Delivered
+        // automatically to build 29 installs via the digi-x-tv update channel.
+        versionCode = 30
+        versionName = "2.3.1"
 
         ndk {
             // TCL / budget Android TVs are 32-bit armv7, so the v7a libtorrent

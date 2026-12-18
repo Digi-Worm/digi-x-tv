@@ -6,7 +6,7 @@ const path = require("path");
 
 const PORT = 8080;
 const ROOT = "C:\\Users\\vivek\\Downloads\\CC\\stremio-tv\\release";
-const APK_NAME = "DigiX-TV-v2.3.0-b29.apk";
+const APK_NAME = "DigiX-TV-v2.3.1-b30.apk";
 
 function listApks() {
   try {
@@ -48,7 +48,7 @@ const server = http.createServer((req, res) => {
  .by{color:#22d3ee;font-size:12px;margin-top:10px;font-weight:600}
 </style></head><body><div class="card">
 <h1>Digi X TV</h1>
-<div class="sub">v2.3.0 (versionCode 29) &middot; Android TV &amp; Android</div>
+<div class="sub">v2.3.1 (versionCode 30) &middot; Android TV &amp; Android</div>
 <ul>${rows || "<li>No APK found</li>"}</ul>
 <div class="note">Tap the file to download, then open it to install.
 You may need to allow "Install unknown apps" for your browser.</div>

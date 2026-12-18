@@ -72,6 +72,19 @@ class ChromecastClient(
     @Volatile
     private var loadOutcome: LoadOutcome = LoadOutcome.UNKNOWN
 
+    /**
+     * URL of the LOAD we are currently waiting on. MEDIA_STATUS events from a
+     * previous media item can arrive just after the new LOAD (the receiver
+     * emits an IDLE/ERROR for the old session first); without this check that
+     * stale message marked the new cast as failed before it had even started.
+     */
+    @Volatile
+    private var expectedMediaUrl: String? = null
+
+    /** mediaSessionId of the LOAD we sent, learned from its first MEDIA_STATUS. */
+    @Volatile
+    private var loadSessionId: Int = -1
+
     /** Device name reported by the receiver, useful for the UI. */
     @Volatile
     var deviceName: String? = null
@@ -103,6 +116,7 @@ class ChromecastClient(
             socket = tls
             output = tls.outputStream
             connected = true
+            Log.i(TAG, "connected to Cast receiver at $host:$port")
             startReader()
 
             // Sender -> receiver, on the connection namespace.
@@ -151,6 +165,8 @@ class ChromecastClient(
         if (!connected) return@withContext false
 
         loadOutcome = LoadOutcome.UNKNOWN
+        expectedMediaUrl = mediaUrl
+        loadSessionId = -1
         val sent = runCatching {
             // The media namespace needs its own virtual connection to the app.
             sendConnect(transport)
@@ -171,7 +187,15 @@ class ChromecastClient(
                         JSONObject().apply {
                             put("metadataType", 0)
                             put("title", title)
-                            if (!poster.isNullOrBlank()) put("images", org.json.JSONArray().put(poster))
+                            // Cast metadata images are objects with a `url`,
+                            // not a bare string array. TCL tolerates the wrong
+                            // shape, but other receivers reject the LOAD.
+                            if (!poster.isNullOrBlank()) {
+                                put(
+                                    "images",
+                                    org.json.JSONArray().put(JSONObject().put("url", poster))
+                                )
+                            }
                         }
                     )
                 }
@@ -188,6 +212,7 @@ class ChromecastClient(
         }.isSuccess
 
         if (!sent) return@withContext false
+        Log.i(TAG, "LOAD sent to $host: $mediaUrl")
 
         // Wait for LOAD to resolve one way or the other.
         val deadline = System.currentTimeMillis() + LOAD_TIMEOUT_MS
@@ -226,6 +251,7 @@ class ChromecastClient(
     suspend fun stop(): Boolean = withContext(Dispatchers.IO) {
         val transport = transportId
         runCatching {
+            Log.i(TAG, "stopping cast on $host (session=$mediaSessionId)")
             if (transport != null && connected && mediaSessionId >= 0) {
                 val payload = JSONObject().apply {
                     put("type", "STOP")
@@ -337,14 +363,34 @@ class ChromecastClient(
                 val statuses = json.optJSONArray("status")
                 if (statuses != null && statuses.length() > 0) {
                     val first = statuses.optJSONObject(0) ?: return
-                    mediaSessionId = first.optInt("mediaSessionId", mediaSessionId)
+                    val sessionId = first.optInt("mediaSessionId", mediaSessionId)
+                    mediaSessionId = sessionId
                     val playerState = first.optString("playerState")
                     val idleReason = first.optString("idleReason")
+                    val mediaUrl = first.optJSONObject("media")?.optString("contentId")
+                    val expected = expectedMediaUrl
+                    // Bind the LOAD to the session that carries its contentId.
+                    // A status for the old media item is ignored.
+                    if (expected != null && mediaUrl == expected && loadSessionId < 0) {
+                        loadSessionId = sessionId
+                    }
+                    val belongsToLoad =
+                        expected != null && (
+                            mediaUrl == expected ||
+                                (loadSessionId >= 0 && sessionId == loadSessionId)
+                            )
                     when {
-                        playerState == "PLAYING" || playerState == "BUFFERING" ->
-                            loadOutcome = LoadOutcome.PLAYING
-                        playerState == "IDLE" && idleReason.isNotEmpty() ->
-                            loadOutcome = LoadOutcome.FAILED
+                        playerState == "PLAYING" || playerState == "BUFFERING" -> {
+                            if (belongsToLoad || loadSessionId < 0) {
+                                loadOutcome = LoadOutcome.PLAYING
+                            }
+                        }
+                        playerState == "IDLE" && idleReason.isNotEmpty() -> {
+                            if (belongsToLoad) {
+                                Log.w(TAG, "media idle before playback: $idleReason")
+                                loadOutcome = LoadOutcome.FAILED
+                            }
+                        }
                     }
                 }
             }

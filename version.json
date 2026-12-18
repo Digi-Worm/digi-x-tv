@@ -1,8 +1,8 @@
 {
-  "versionName": "2.3.0",
-  "versionCode": 29,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.0-b29/DigiX-TV-v2.3.0-b29.apk",
-  "sha256": "3f21b6cc15af54877041335cb3300f00bf5554a0b0f596c00b4136048f3802ef",
-  "sizeBytes": 39228326,
-  "notes": "Audio track selection fixed, Auto quality follows measured internet speed, no more stream hopping, date-sorted Recently Added dashboard. Build 29 is the bridge to the digi-x-tv update channel."
+  "versionName": "2.3.1",
+  "versionCode": 30,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.1-b30/DigiX-TV-v2.3.1-b30.apk",
+  "sha256": "625786dacbb1c30e6b14148a25b48bac42758bff2f2badc8ef1d7a8dcfa9894f",
+  "sizeBytes": 39234574,
+  "notes": "Cast fixes: local-network permission prompt, persistent TV receiver, Chromecast-to-Digi routing, cast title/stop handling. Installs in place over build 29."
 }

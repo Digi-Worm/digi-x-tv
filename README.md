@@ -151,22 +151,24 @@ To publish an update (from build 29 onward):
 1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`, build the
    signed release APK.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` and attach the
-   APK asset (e.g. `DigiX-TV-v2.3.0-b29.apk`).
+   APK asset (e.g. `DigiX-TV-v2.3.1-b30.apk`).
 3. Edit `version.json` at the repo root so `versionCode`, `versionName`,
    `apkUrl` and `notes` match, and push it to `main`.
-4. Installed builds see it on the next launch or manual check.
+4. Installed builds see it on the next launch or manual check; tapping Update
+   downloads, verifies the versionCode and hands it to the installer. Same
+   signing key means it updates in place without uninstalling.
 
 Android forbids silent self-updates, so the final step is always the system's own
 "update this app?" prompt. The APK must also be signed with the same key as the
 installed build, and users must allow "install unknown apps" for Digi X TV.
 
-**Bridge release / migration (build 29).** Build 28 and earlier still read
-`update.json` from `xflix-tv/main`, so build 29 is announced there once. It is
-the last build on that channel; from build 29 onward the app reads
+**Bridge release / migration (build 29 → 30).** Build 28 and earlier still read
+`update.json` from `xflix-tv/main`, so build 29 is announced there once. Build 29
+was the last build on that channel; from build 29 onward the app reads
 `digi-x-tv/main/version.json`. Build 28 was debug-signed with an old key and
-build 29 uses the stable release key, so existing devices must uninstall build
-28 once and install build 29. Every later update signed with the release key
-installs in place.
+build 29/30 use the stable release key, so existing build 28 devices must
+uninstall once and install the current release. Once on build 29, every later
+update (including build 30, the cast fix) installs in place automatically.
 
 ### Why an update could "do nothing"
 
@@ -218,7 +220,20 @@ window was making real TVs intermittently absent.
 
 **Digi X TV** (`_digixtv._tcp.`, port 47823) — the phone sends a stream
 *descriptor*; the TV resolves it itself through its own torrent engine, so
-playback continues after the phone leaves the room or locks.
+playback continues after the phone leaves the room or locks. On a TV the
+receiver is kept alive by a foreground service (`CastReceiverService`), so the
+TV stays discoverable while on the home screen or in another app. If Android
+blocks the background launch of the player, an incoming-cast notification is
+posted and the cast starts when the notification is tapped or the app is opened.
+The TV's own receiver is excluded from the phone's picker, Digi X TV targets are
+listed before Chromecast targets, and picking the Chromecast row of a TV that
+also runs Digi X TV for a torrent/MKV source automatically routes to the Digi
+X TV receiver on the same address.
+
+**Runtime permissions are required on modern Android.** Android 13+ needs
+`NEARBY_WIFI_DEVICES` and Android 17+ needs `ACCESS_LOCAL_NETWORK` for LAN
+discovery and connections. The phone asks for them when Cast is tapped; without
+them the picker sat on "Scanning…" forever with no error.
 
 **Chromecast / Google Cast** (`_googlecast._tcp.`, port 8009) — implemented
 natively in `ChromecastClient`, with no Play Services dependency and no
@@ -230,9 +245,12 @@ A Chromecast is a *dumb player*: it fetches the media URL itself and can only
 decode MP4 and WebM (no Matroska, which is most torrent releases). Two
 consequences, both surfaced in the UI rather than failing silently:
 
-- A source with no direct `url` (pure torrent) is rejected with an explanation.
-- An `.mkv`/`.avi`/`.wmv`/`.flv` URL is rejected before the connection opens,
-  because the receiver would otherwise sit on a black screen.
+- A source with no direct `url` (pure torrent) is routed to a Digi X TV
+  receiver on the same TV when one is running; if not, it is rejected with an
+  explanation to open Digi X TV on the TV and pick its Digi X TV row.
+- An `.mkv`/`.avi`/`.wmv`/`.flv` URL is routed the same way or rejected before
+  the connection opens, because the receiver would otherwise sit on a black
+  screen.
 
 `play()` waits for the receiver's verdict and treats `LOAD_FAILED` or an `IDLE`
 state with an `idleReason` as failure. A well-formed `LOAD` is always *accepted*
