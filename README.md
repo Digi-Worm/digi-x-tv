@@ -151,7 +151,7 @@ To publish an update (from build 29 onward):
 1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`, build the
    signed release APK.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` and attach the
-   APK asset (e.g. `DigiX-TV-v2.4.0-b32.apk`).
+   APK asset (e.g. `DigiX-TV-v2.4.1-b33.apk`).
 3. Edit `version.json` at the repo root so `versionCode`, `versionName`,
    `apkUrl` and `notes` match, and push it to `main`.
 4. Installed builds see it on the next launch or manual check; tapping Update
@@ -168,8 +168,8 @@ was the last build on that channel; from build 29 onward the app reads
 `digi-x-tv/main/version.json`. Build 28 was debug-signed with an old key and
 build 29+ use the stable release key, so existing build 28 devices must uninstall
 once and install the current release. Once on build 29 or newer, every later
-update (builds 30/31 cast fixes, build 32 phone-served casting) installs in place
-automatically.
+update (builds 30/31 cast fixes, build 32 phone-served casting, build 33
+background-cast fixes) installs in place automatically.
 
 ### Why an update could "do nothing"
 
@@ -253,10 +253,28 @@ works: for a torrent, the phone runs the torrent in its own `TorrentEngine`,
 serves it over LAN on the range server (`http://<phone-ip>:<port>/<fileIdx>`),
 and sends that URL to the Chromecast. The phone holds a partial wake lock and
 must stay on the same Wi-Fi while you watch. If the TV also exposes a Digi X TV
-receiver (app installed and running), the same Chromecast row auto-routes to
-that receiver instead, so playback survives the phone leaving. A TV with neither
-Digi X TV nor Chromecast/Google Cast (e.g. only AirPlay/Miracast) cannot be
-driven from this app.
+receiver whose Activity is on screen, the same Chromecast row auto-routes to
+that receiver so playback survives the phone leaving. A TV with neither Digi X
+TV nor Chromecast/Google Cast (e.g. only AirPlay/Miracast) cannot be driven from
+this app.
+
+**Background casts and the "timer plays but no video" bug.** A TV-side receiver
+can keep running while its Activity is not on screen, but Android blocks a
+foreground service from bringing that Activity forward (verified in logcat:
+`Background activity launch blocked`). Playback used to start anyway: audio and
+the timer advanced in the background while the viewer saw the launcher or the
+TV's Cast screen, with no picture. Build 33 fixes this three ways:
+
+1. `/health` now reports `appForeground`. If the viewer picks a Digi X TV target
+   whose app is in the background and that TV also exposes Chromecast, the phone
+   automatically routes to the Chromecast (phone-served) so the picture appears
+   without opening the TV app.
+2. If there is no Chromecast fallback, the pending cast is held in
+   `CastReceiverHub` and playback only starts once the TV Activity is RESUMED;
+   the incoming-cast notification opens the app with the video visible.
+3. `PlayerScreen` pauses when its Activity leaves the foreground and resumes on
+   return, and a stream prepared while backgrounded waits for ON_RESUME. No more
+   invisible audio/timer in the launcher.
 
 `play()` waits for the receiver's verdict and treats `LOAD_FAILED` or an `IDLE`
 state with an `idleReason` as failure. A well-formed `LOAD` is always *accepted*

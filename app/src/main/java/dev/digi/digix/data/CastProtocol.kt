@@ -62,6 +62,14 @@ data class CastTarget(
     val host: String,
     val port: Int,
     val kind: CastKind = CastKind.DIGIX,
+    /**
+     * True when the Digi X TV Activity is actually on screen on that TV.
+     * A backgrounded receiver can accept a cast and stream audio, but Android
+     * blocks bringing the Activity forward, so the viewer would see no video.
+     * The phone uses this to prefer a Chromecast path that displays immediately.
+     * Null for older builds and for Chromecast targets (unknown).
+     */
+    val appForeground: Boolean? = null,
 )
 
 /**
@@ -96,6 +104,8 @@ data class CastStatus(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playing: Boolean = false,
+    /** Only meaningful on `/health`: is the TV app's Activity visible? */
+    val appForeground: Boolean? = null,
 )
 
 /**

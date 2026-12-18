@@ -789,6 +789,10 @@ class CastDiscovery(private val context: Context) {
     fun findDigiPeer(host: String): CastTarget? =
         _targets.value.firstOrNull { it.kind == CastKind.DIGIX && it.host == host }
 
+    /** A Chromecast endpoint on the same TV [host], if one was discovered. */
+    fun findChromecastPeer(host: String): CastTarget? =
+        _targets.value.firstOrNull { it.kind == CastKind.CHROMECAST && it.host == host }
+
     /**
      * Ask [host] directly whether it runs the Digi X TV receiver. Used when the
      * viewer picked the Chromecast entry of a TV that also runs Digi X TV (a
@@ -830,10 +834,16 @@ class CastDiscovery(private val context: Context) {
                 // Parsing the full health payload (a CastStatus carrying only
                 // a device name) keeps the probe honest: a random web server
                 // on the same port will not decode as one of our TVs.
-                val name = runCatching {
-                    CastJson.decodeFromString(CastStatus.serializer(), body).deviceName
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@use null
-                CastTarget(name = name, host = bareHost, port = port)
+                val status = runCatching {
+                    CastJson.decodeFromString(CastStatus.serializer(), body)
+                }.getOrNull()
+                val name = status?.deviceName?.takeIf { it.isNotBlank() } ?: return@use null
+                CastTarget(
+                    name = name,
+                    host = bareHost,
+                    port = port,
+                    appForeground = status.appForeground,
+                )
             }
         }.getOrNull()
 

@@ -1,8 +1,8 @@
 {
-  "versionName": "2.4.0",
-  "versionCode": 32,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.0-b32/DigiX-TV-v2.4.0-b32.apk",
-  "sha256": "ec52e804339332d91d26ad2260e609778700ebd4c54095ce3349157991cb2ce8",
-  "sizeBytes": 39236898,
-  "notes": "Cast to any Chromecast TV even without Digi X TV installed: the phone serves the torrent over LAN. Direct MKV supported; cast fixes from build 30/31 included. Installs in place."
+  "versionName": "2.4.1",
+  "versionCode": 33,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.1-b33/DigiX-TV-v2.4.1-b33.apk",
+  "sha256": "efc2e37edefe742bf92e2c8cc44e110e8fc6b3c134f3b045f99dec7327dedfe3",
+  "sizeBytes": 39239634,
+  "notes": "Fixes cast starting in the background (timer/audio but no video): background TV app now routes to Chromecast automatically or waits for the app to be visible; playback pauses when the app leaves foreground. Installs in place."
 }

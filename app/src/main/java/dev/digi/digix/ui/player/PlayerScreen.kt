@@ -82,6 +82,9 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -567,6 +570,35 @@ fun PlayerScreen(
             .build()
     }
 
+    // Pause when the TV/phone leaves the foreground. Without this, pressing
+    // Home on the TV kept ExoPlayer playing audio (and advancing the time
+    // counter) in the background while the screen showed the launcher, which
+    // reads as "the timer plays but there is no video". Resume only if this
+    // screen paused playback itself; a manual pause stays paused.
+    val playerLifecycleOwner = LocalLifecycleOwner.current
+    var resumeAfterBackground by remember { mutableStateOf(false) }
+    DisposableEffect(playerLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (exoPlayer.isPlaying) {
+                        resumeAfterBackground = true
+                        exoPlayer.pause()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (resumeAfterBackground) {
+                        resumeAfterBackground = false
+                        exoPlayer.play()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        playerLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { playerLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -720,6 +752,12 @@ fun PlayerScreen(
                 exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(it)), targetPos)
                 exoPlayer.prepare()
                 exoPlayer.playWhenReady = true
+                if (!playerLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    // Prepared while backgrounded: hold the first frame until
+                    // the next ON_RESUME instead of playing audio invisibly.
+                    resumeAfterBackground = true
+                    exoPlayer.pause()
+                }
             } catch (e: Exception) {
                 Log.e("PlayerScreen", "Media preparation failed", e)
                 error = "Playback failed: ${e.message?.take(100)}"

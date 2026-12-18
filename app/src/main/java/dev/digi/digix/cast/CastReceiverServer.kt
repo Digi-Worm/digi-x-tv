@@ -69,6 +69,8 @@ class CastReceiverServer(
     private val deviceName: String,
     private val onCast: (CastRequest) -> Unit,
     private val onStopCast: () -> Unit,
+    /** Whether the TV's Activity is visible; surfaced by `/health`. */
+    private val foregroundProvider: () -> Boolean = { false },
 ) {
 
     /** The port actually bound; the preferred port may already be in use. */
@@ -248,7 +250,16 @@ class CastReceiverServer(
         when (request.path) {
             "/health" ->
                 if (request.method == "GET") {
-                    respond(client, 200, encodeStatus(CastStatus(deviceName = deviceName)))
+                    respond(
+                        client,
+                        200,
+                        encodeStatus(
+                            CastStatus(
+                                deviceName = deviceName,
+                                appForeground = foregroundProvider(),
+                            )
+                        ),
+                    )
                 } else {
                     methodNotAllowed(client, "GET, OPTIONS")
                 }

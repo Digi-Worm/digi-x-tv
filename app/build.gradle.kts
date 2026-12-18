@@ -26,11 +26,12 @@ android {
         applicationId = "dev.digi.digix"
         minSdk = 24
         targetSdk = 34
-        // Build 32: cast to Chromecast-only TVs without Digi X TV installed
-        // (phone serves the torrent over LAN), direct MKV support, plus the
-        // build-30/31 cast and scan fixes. Delivered via digi-x-tv updates.
-        versionCode = 32
-        versionName = "2.4.0"
+        // Build 33: cast into a backgrounded TV app no longer starts invisible
+        // audio/timer; pending casts wait for the Activity to be foreground, and
+        // playback pauses when the app leaves the foreground. Also includes
+        // phone-served Chromecast torrents and the build-30/31 cast fixes.
+        versionCode = 33
+        versionName = "2.4.1"
 
         ndk {
             // TCL / budget Android TVs are 32-bit armv7, so the v7a libtorrent

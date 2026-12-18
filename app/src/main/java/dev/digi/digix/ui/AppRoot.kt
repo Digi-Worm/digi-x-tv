@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.digi.digix.DigiXApp
 import dev.digi.digix.cast.CastController
+import dev.digi.digix.cast.CastReceiverHub
 import dev.digi.digix.data.CastRequest
 import dev.digi.digix.data.Stream
 import dev.digi.digix.ui.cast.CastSheet
@@ -392,6 +393,21 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     // request, and the request is consumed as soon as it is acted on.
     var activeCast by remember { mutableStateOf<dev.digi.digix.ui.IncomingCast?>(null) }
 
+    // A cast received while the TV app is not on screen must NOT start playback
+    // in the background: ExoPlayer would play audio and advance the timer while
+    // the TV is still showing the launcher, which is exactly "timer plays but no
+    // video". Hold it until the Activity is RESUMED; the cast notification
+    // opens the app, and the pending request starts with a visible surface.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(Unit) {
+        // ON_RESUME may have fired before this composition attached.
+        CastReceiverHub.setAppVisible(isResumed)
+        onDispose { CastReceiverHub.setAppVisible(false) }
+    }
+
     // The phone-side controller only exists where there is a touchscreen. On a
     // TV it stays null and every cast affordance disappears from the UI.
     val context = LocalContext.current
@@ -450,8 +466,14 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     // title instead of whatever detail page happened to be open, starts at the
     // cast resume point, and never falls back to the old title's streams if the
     // cast source fails.
-    LaunchedEffect(incomingCast) {
+    LaunchedEffect(incomingCast, isResumed) {
         val cast = incomingCast ?: return@LaunchedEffect
+        if (!isResumed) {
+            // Leave the request queued in CastReceiverHub; the notification /
+            // opening the app brings us back here with the Activity visible.
+            android.util.Log.i("DigiXTV", "cast pending until app is foreground: ${cast.title}")
+            return@LaunchedEffect
+        }
         android.util.Log.i("DigiXTV", "incoming cast: ${cast.title}")
         activeCast = cast
         vm.selectStream(cast.stream)
@@ -497,12 +519,22 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     LaunchedEffect(tab, inDetail, playing) {
         if (tab == Tab.Home && !inDetail && playing == null) vm.refreshHomeIfStale()
     }
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            // Never re-fetch thirty shelves while a video is playing; the
-            // return-to-Home trigger catches up as soon as playback ends.
-            if (event == Lifecycle.Event.ON_RESUME && playing == null) vm.refreshHomeIfStale()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    CastReceiverHub.setAppVisible(true)
+                    // Never re-fetch thirty shelves while a video is playing;
+                    // the return-to-Home trigger catches up when playback ends.
+                    if (playing == null) vm.refreshHomeIfStale()
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    isResumed = false
+                    CastReceiverHub.setAppVisible(false)
+                }
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }

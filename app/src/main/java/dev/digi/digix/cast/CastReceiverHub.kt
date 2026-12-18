@@ -57,6 +57,14 @@ object CastReceiverHub {
     @Volatile
     private var appContext: Context? = null
 
+    /** Set by AppRoot's lifecycle observer; exposed through `/health`. */
+    @Volatile
+    private var appVisible: Boolean = false
+
+    fun setAppVisible(visible: Boolean) {
+        appVisible = visible
+    }
+
     /** True on Android TV / Google TV / Leanback boxes. */
     fun isTelevision(context: Context): Boolean = runCatching {
         val pm = context.packageManager
@@ -105,6 +113,7 @@ object CastReceiverHub {
                 cancelIncomingNotification(app)
                 _stopSignal.value = _stopSignal.value + 1
             },
+            foregroundProvider = { appVisible },
         )
         server = s
         // NSD and the socket can both fail (port taken, no LAN). That must never

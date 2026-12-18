@@ -127,7 +127,32 @@ class CastController(private val context: Context) {
         val request = pending ?: return
         android.util.Log.i("CastController", "castTo ${target.name} (${target.kind}) ${target.host}:${target.port}")
         if (target.kind == CastKind.DIGIX) {
-            sendToDigi(target, request)
+            // If the TV's app is backgrounded, Android will block bringing it
+            // forward and playback would run audio/timer with no picture. When
+            // the same TV also exposes a Chromecast, use that instead: the TV
+            // displays immediately (phone-served for torrents). If the Digi app
+            // is visible (or we cannot tell), keep the preferred in-app path.
+            val chromecastPeer = discovery.findChromecastPeer(target.host)
+            if (chromecastPeer == null) {
+                sendToDigi(target, request)
+                return
+            }
+            busy = true
+            error = null
+            scope.launch {
+                val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
+                busy = false
+                val appVisible = digi?.appForeground
+                if (appVisible == false || digi == null) {
+                    android.util.Log.i(
+                        "CastController",
+                        "Digi app is not foreground on ${target.host}; using its Chromecast so video displays",
+                    )
+                    castToChromecastTarget(chromecastPeer, request)
+                } else {
+                    sendToDigi(target, request)
+                }
+            }
             return
         }
         castToChromecastTarget(target, request)
@@ -164,10 +189,13 @@ class CastController(private val context: Context) {
             return
         }
 
-        // Torrent: use a Digi X TV receiver at the same address when one is live.
+        // Torrent: use a Digi X TV receiver at the same address only when its
+        // Activity is actually on screen. A backgrounded receiver would accept
+        // the cast and play audio/timer invisibly; the phone-served Chromecast
+        // path produces a visible picture straight away.
         val known = discovery.findDigiPeer(target.host)
-        if (known != null) {
-            android.util.Log.i("CastController", "routing torrent to Digi X TV peer ${known.name}")
+        if (known?.appForeground == true) {
+            android.util.Log.i("CastController", "routing torrent to visible Digi X TV peer ${known.name}")
             sendToDigi(known, request)
             return
         }
@@ -176,20 +204,21 @@ class CastController(private val context: Context) {
         scope.launch {
             val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
             busy = false
-            if (digi != null) {
-                android.util.Log.i("CastController", "discovered Digi X TV peer at ${target.host}; routing")
+            if (digi != null && digi.appForeground != false) {
+                android.util.Log.i("CastController", "discovered visible Digi X TV peer at ${target.host}; routing")
                 sendToDigi(digi, request)
             } else {
-                // No Digi X TV receiver: serve the torrent from the phone.
+                // No visible Digi X TV receiver: serve the torrent from the phone
+                // to the Chromecast so the picture appears even without our app.
                 castTorrentToChromecast(target, request)
             }
         }
     }
 
-    /** Try a Digi X TV receiver at the same address; otherwise show [message]. */
+    /** Try a visible Digi X TV receiver at the same address; otherwise show [message]. */
     private fun routeToDigiPeerOrError(target: CastTarget, request: CastRequest, message: String) {
         val known = discovery.findDigiPeer(target.host)
-        if (known != null) {
+        if (known?.appForeground == true) {
             sendToDigi(known, request)
             return
         }
@@ -198,7 +227,7 @@ class CastController(private val context: Context) {
         scope.launch {
             val digi = runCatching { discovery.probeDigiXHost(target.host) }.getOrNull()
             busy = false
-            if (digi != null) {
+            if (digi != null && digi.appForeground != false) {
                 sendToDigi(digi, request)
             } else {
                 error = message
