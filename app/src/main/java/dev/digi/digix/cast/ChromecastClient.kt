@@ -431,8 +431,14 @@ class ChromecastClient(
          * The device always *accepts* a well-formed LOAD and then reports
          * LOAD_FAILED asynchronously if it cannot fetch or decode the media, so
          * returning early would report a broken cast as a success.
+         *
+         * 45 s, not 10 s: a phone-served large MKV (e.g. a 3.8 GB 1080p release
+         * at ~10 MB/s) can take 20-35 s before the TV's Cast player reports
+         * BUFFERING. The old 10 s timeout declared failure while the TV was
+         * still starting, closed the session and left the viewer looking at a
+         * black screen with a running timer.
          */
-        private const val LOAD_TIMEOUT_MS = 10_000
+        private const val LOAD_TIMEOUT_MS = 45_000
 
         private const val MAX_FRAME = 64 * 1024
 

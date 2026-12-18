@@ -26,12 +26,11 @@ android {
         applicationId = "dev.digi.digix"
         minSdk = 24
         targetSdk = 34
-        // Build 33: cast into a backgrounded TV app no longer starts invisible
-        // audio/timer; pending casts wait for the Activity to be foreground, and
-        // playback pauses when the app leaves the foreground. Also includes
-        // phone-served Chromecast torrents and the build-30/31 cast fixes.
-        versionCode = 33
-        versionName = "2.4.1"
+        // Build 34: Chromecast LOAD timeout 10s -> 45s so slow phone-served MKV
+        // starts are not reported as failures while the TV is still buffering;
+        // plus the background-cast and phone-served cast fixes from build 30-33.
+        versionCode = 34
+        versionName = "2.4.2"
 
         ndk {
             // TCL / budget Android TVs are 32-bit armv7, so the v7a libtorrent

@@ -357,7 +357,9 @@ private fun ScanningHint(m: UiMetrics) {
             "Local network when Android asks. For a TV with Digi X TV installed, pick " +
             "its Digi X TV row (plays torrents on the TV itself). For a TV with only " +
             "Chromecast, pick its Chromecast row; the phone streams the torrent while " +
-            "you watch. If the TV still never appears, enter its IP below.",
+            "you watch. Large releases can take 20-40 s to start and some open on a " +
+            "black screen for 10-15 s (studio logos) while the timer runs — wait for " +
+            "the picture before pausing. If the TV still never appears, enter its IP below.",
         color = Muted,
         fontSize = m.f(11f),
         lineHeight = m.f(16f),

@@ -1,8 +1,8 @@
 {
-  "versionName": "2.4.1",
-  "versionCode": 33,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.1-b33/DigiX-TV-v2.4.1-b33.apk",
-  "sha256": "efc2e37edefe742bf92e2c8cc44e110e8fc6b3c134f3b045f99dec7327dedfe3",
-  "sizeBytes": 39239634,
-  "notes": "Fixes cast starting in the background (timer/audio but no video): background TV app now routes to Chromecast automatically or waits for the app to be visible; playback pauses when the app leaves foreground. Installs in place."
+  "versionName": "2.4.2",
+  "versionCode": 34,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.2-b34/DigiX-TV-v2.4.2-b34.apk",
+  "sha256": "6987f8cce084ebbf29eeaa1ba312ab57021320ed13c814ab85d5fefd487ea451",
+  "sizeBytes": 39239798,
+  "notes": "Cast video fix: Chromecast wait raised 10s -> 45s for slow phone-served MKV starts (no false error), black-intro guidance, plus build 33 background-cast fix. Installs in place."
 }

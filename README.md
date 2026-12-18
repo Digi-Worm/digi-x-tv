@@ -151,7 +151,7 @@ To publish an update (from build 29 onward):
 1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`, build the
    signed release APK.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` and attach the
-   APK asset (e.g. `DigiX-TV-v2.4.1-b33.apk`).
+   APK asset (e.g. `DigiX-TV-v2.4.2-b34.apk`).
 3. Edit `version.json` at the repo root so `versionCode`, `versionName`,
    `apkUrl` and `notes` match, and push it to `main`.
 4. Installed builds see it on the next launch or manual check; tapping Update
@@ -169,7 +169,7 @@ was the last build on that channel; from build 29 onward the app reads
 build 29+ use the stable release key, so existing build 28 devices must uninstall
 once and install the current release. Once on build 29 or newer, every later
 update (builds 30/31 cast fixes, build 32 phone-served casting, build 33
-background-cast fixes) installs in place automatically.
+background-cast fixes, build 34 slow-start timeout) installs in place automatically.
 
 ### Why an update could "do nothing"
 
@@ -275,6 +275,17 @@ TV's Cast screen, with no picture. Build 33 fixes this three ways:
 3. `PlayerScreen` pauses when its Activity leaves the foreground and resumes on
    return, and a stream prepared while backgrounded waits for ON_RESUME. No more
    invisible audio/timer in the launcher.
+
+**Black openings and slow phone-served starts.** Two things made the Chromecast
+path look broken on a TCL even after the above: some releases open with a black
+picture (only audio/timer) for the first ~10–15 s, and a large phone-served MKV
+can take 20–35 s to reach the TV's Cast player. The app used to declare failure
+after 10 s, close the session and show "couldn't play" while the TV was still
+buffering. Build 34 waits up to 45 s for the receiver's verdict; the cast sheet
+now says to let a large/black opening settle before pausing. Verified with the
+Spider-Man: Brand New Day release: its first 10 s decode black, the picture
+appears by 15–20 s, and the TV renders it from both a host range server and the
+phone's torrent server.
 
 `play()` waits for the receiver's verdict and treats `LOAD_FAILED` or an `IDLE`
 state with an `idleReason` as failure. A well-formed `LOAD` is always *accepted*

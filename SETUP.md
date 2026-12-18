@@ -145,14 +145,14 @@ Publishing an in-app update is three steps:
 
 1. Build the signed release APK and compute its SHA-256 + byte size.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` (e.g.
-   `v2.4.1-b33`) with the asset `DigiX-TV-v2.4.1-b33.apk`.
+   `v2.4.2-b34`) with the asset `DigiX-TV-v2.4.2-b34.apk`.
 3. Commit `version.json` at the repo root and push to `main`:
 
    ```json
    {
-     "versionName": "2.4.1",
-     "versionCode": 33,
-     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.1-b33/DigiX-TV-v2.4.1-b33.apk",
+     "versionName": "2.4.2",
+     "versionCode": 34,
+     "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.2-b34/DigiX-TV-v2.4.2-b34.apk",
      "sha256": "<64 hex chars>",
      "sizeBytes": 12345678,
      "notes": "Short user-facing release notes"
@@ -175,12 +175,12 @@ to versionCode 29. Build 28 downloads it from there, then build 29 checks
 Edit `app/build.gradle.kts`:
 
 ```kotlin
-versionCode = 34         // always +1
-versionName = "2.4.2"    // semantic
+versionCode = 35         // always +1
+versionName = "2.4.3"    // semantic
 ```
 
 `versionCode` must strictly increase or the TV will refuse the downgrade/upgrade
-depending on direction. The current release is **2.4.1 / build 33**; update
+depending on direction. The current release is **2.4.2 / build 34**; update
 `version.json` to match the new tag and APK in the same commit.
 
 ---
@@ -189,7 +189,7 @@ depending on direction. The current release is **2.4.1 / build 33**; update
 
 ```
 git add -A
-git commit -m "Digi X TV v2.4.1 (versionCode 33): <what changed>"
+git commit -m "Digi X TV v2.4.2 (versionCode 34): <what changed>"
 git push origin main
 ```
 
