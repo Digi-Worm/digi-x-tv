@@ -26,11 +26,11 @@ android {
         applicationId = "dev.digi.digix"
         minSdk = 24
         targetSdk = 34
-        // Build 30: cast fixes (runtime LAN permission, persistent TV receiver,
-        // Chromecast->Digi routing, cast title/stream/stop handling). Delivered
-        // automatically to build 29 installs via the digi-x-tv update channel.
-        versionCode = 30
-        versionName = "2.3.1"
+        // Build 31: cast scan reliability (longer per-probe timeouts, whole-call
+        // ceiling, default-port retry) on top of the build-30 cast fixes.
+        // Delivered automatically to build 29/30 installs via digi-x-tv.
+        versionCode = 31
+        versionName = "2.3.2"
 
         ndk {
             // TCL / budget Android TVs are 32-bit armv7, so the v7a libtorrent

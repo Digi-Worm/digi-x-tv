@@ -1,8 +1,8 @@
 {
-  "versionName": "2.3.1",
-  "versionCode": 30,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.1-b30/DigiX-TV-v2.3.1-b30.apk",
-  "sha256": "625786dacbb1c30e6b14148a25b48bac42758bff2f2badc8ef1d7a8dcfa9894f",
-  "sizeBytes": 39234574,
-  "notes": "Cast fixes: local-network permission prompt, persistent TV receiver, Chromecast-to-Digi routing, cast title/stop handling. Installs in place over build 29."
+  "versionName": "2.3.2",
+  "versionCode": 31,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.3.2-b31/DigiX-TV-v2.3.2-b31.apk",
+  "sha256": "4763dcf0c73e5752b6bb92626fa068d147352afa12a94f784aefaae42c6a621d",
+  "sizeBytes": 39234790,
+  "notes": "Cast scan reliability: 900 ms probes, call timeout, default-port retry, 128-way concurrency. Installs in place over build 29/30."
 }

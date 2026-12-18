@@ -14,6 +14,7 @@ import dev.digi.digix.data.CastKind
 import dev.digi.digix.data.CastRequest
 import dev.digi.digix.data.CastStatus
 import dev.digi.digix.data.CastTarget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -381,7 +382,9 @@ class CastDiscovery(private val context: Context) {
             if (!immediate) delay(SCAN_INTERVAL_MS)
             while (isActive && wantDiscovery) {
                 runCatching { scanSubnet() }
-                    .onFailure { Log.w(TAG, "subnet scan failed", it) }
+                    .onFailure {
+                        if (it !is CancellationException) Log.w(TAG, "subnet scan failed", it)
+                    }
                 pruneStale()
                 delay(SCAN_INTERVAL_MS)
             }
@@ -408,7 +411,11 @@ class CastDiscovery(private val context: Context) {
         // full receiver range before concluding there are no TVs. Only runs in
         // that case, which keeps the common path fast.
         if (found == 0) {
-            val extended = (1..SCAN_PORT_ATTEMPTS).map { CAST_DEFAULT_PORT + it }
+            // Retry the default port too: a TV that is busy decoding/uploading
+            // can miss the first 900 ms window, and probing only the fallback
+            // ports would then report "no Digi X TV" while the TV is right there.
+            val extended = listOf(CAST_DEFAULT_PORT) +
+                (1..SCAN_PORT_ATTEMPTS).map { CAST_DEFAULT_PORT + it }
             found = sweep(hosts, extended)
             Log.d(TAG, "extended scan on ports $extended found $found")
         }
@@ -960,14 +967,20 @@ class CastDiscovery(private val context: Context) {
         const val SCAN_INTERVAL_MS = 8_000L
 
         /**
-         * Bounds the worst case. A live TV answers in single-digit milliseconds;
-         * an *absent* address is what costs time, because the OS waits on ARP
-         * before giving up. 400 ms was enough to reach every TV on the test
-         * network, and a full /24 sweep then lands in roughly two batches.
+         * Bounds one probe. A live TV answers in single-digit milliseconds when
+         * idle, but a TCL while it is decoding + seeding can take several
+         * hundred ms; 400 ms intermittently missed the Digi X TV while the
+         * Chromecast endpoint on the same host answered. 900 ms gives the app
+         * room while still keeping an absent /24 sweep to a couple of seconds.
          */
-        const val SCAN_TIMEOUT_MS = 400L
+        const val SCAN_TIMEOUT_MS = 900L
 
-        const val SCAN_CONCURRENCY = 254
+        /**
+         * Leave headroom for the phone's Wi-Fi stack. 254 simultaneous sockets
+         * occasionally took tens of seconds on a congested 2.4 GHz network;
+         * two batches of 128 are far more predictable.
+         */
+        const val SCAN_CONCURRENCY = 128
 
         /**
          * Budget for one Cast setup probe.
@@ -977,7 +990,7 @@ class CastDiscovery(private val context: Context) {
          * and the earlier 400 ms window is what made real Cast TVs intermittently
          * invisible in the picker.
          */
-        const val CHROMECAST_TIMEOUT_MS = 1_200L
+        const val CHROMECAST_TIMEOUT_MS = 1_500L
 
         /** The receiver binds [CAST_DEFAULT_PORT] + 0..10, so match that range. */
         const val SCAN_PORT_ATTEMPTS = 3
@@ -1011,6 +1024,9 @@ class CastDiscovery(private val context: Context) {
             OkHttpClient.Builder()
                 .connectTimeout(SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .readTimeout(SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                // Whole-call ceiling: a socket that never completes connect/read
+                // must not stall the sweep (one 2.4 GHz scan took 62 s without it).
+                .callTimeout(1_600, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(false)
                 .dispatcher(
                     okhttp3.Dispatcher().apply {
@@ -1036,6 +1052,7 @@ class CastDiscovery(private val context: Context) {
             OkHttpClient.Builder()
                 .connectTimeout(CHROMECAST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .readTimeout(CHROMECAST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .callTimeout(2_400, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(false)
                 .dispatcher(
                     okhttp3.Dispatcher().apply {

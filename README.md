@@ -151,7 +151,7 @@ To publish an update (from build 29 onward):
 1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`, build the
    signed release APK.
 2. Create a GitHub release tagged `v<versionName>-b<versionCode>` and attach the
-   APK asset (e.g. `DigiX-TV-v2.3.1-b30.apk`).
+   APK asset (e.g. `DigiX-TV-v2.3.2-b31.apk`).
 3. Edit `version.json` at the repo root so `versionCode`, `versionName`,
    `apkUrl` and `notes` match, and push it to `main`.
 4. Installed builds see it on the next launch or manual check; tapping Update
@@ -168,7 +168,7 @@ was the last build on that channel; from build 29 onward the app reads
 `digi-x-tv/main/version.json`. Build 28 was debug-signed with an old key and
 build 29/30 use the stable release key, so existing build 28 devices must
 uninstall once and install the current release. Once on build 29, every later
-update (including build 30, the cast fix) installs in place automatically.
+update (including builds 30 and 31, the cast fixes) installs in place automatically.
 
 ### Why an update could "do nothing"
 
