@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
@@ -71,6 +72,7 @@ fun DetailScreen(
     onAudioLanguageChange: (String) -> Unit = {},
     /** Present only on touch devices: hands the title to a TV instead of playing here. */
     onCastRequest: ((dev.digi.digix.data.CastRequest) -> Unit)? = null,
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val meta = state.meta
@@ -126,7 +128,10 @@ fun DetailScreen(
         val targets = listOfNotNull(effectiveStream) + state.streams
             .rankForPlayback(networkKbps)
             .filter { !it.infoHash.isNullOrBlank() }
-        val topToPrewarm = targets.distinctBy { it.infoHash }.take(2)
+        // On slower lines (<15 Mbps), prewarm only the #1 source so it gets full
+        // bandwidth instead of splitting throughput across two competing torrents.
+        val prewarmCount = if (networkKbps in 1..14_999) 1 else 2
+        val topToPrewarm = targets.distinctBy { it.infoHash }.take(prewarmCount)
         withContext(Dispatchers.IO) {
             topToPrewarm.map { s ->
                 async {
@@ -197,6 +202,7 @@ fun DetailScreen(
                     }
                 },
                 onToggleLibrary = onToggleLibrary,
+                onBack = onBack,
             )
         }
 
@@ -408,6 +414,7 @@ private fun Backdrop(
     onPlay: () -> Unit,
     onCast: (() -> Unit)? = null,
     onToggleLibrary: (dev.digi.digix.data.Meta) -> Unit = {},
+    onBack: (() -> Unit)? = null,
 ) {
     // Hero height is a share of the *screen*, not of the parent.
     //
@@ -458,6 +465,29 @@ private fun Backdrop(
                 Brush.horizontalGradient(listOf(Color(0xEE141414), Color(0x88141414), Color.Transparent))
             )
         )
+        // Visible Back button for touch, mouse, and remote navigation.
+        onBack?.let { back ->
+            var backFocused by remember { mutableStateOf(false) }
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = m.d(TvDimens.contentStart), top = m.d(14.dp))
+                    .size(m.d(36.dp))
+                    .clip(CircleShape)
+                    .background(if (backFocused) Color(0xCCFFFFFF) else Color(0x80000000))
+                    .border(m.d(1.dp), Color.White.copy(alpha = if (backFocused) 0.9f else 0.28f), CircleShape)
+                    .onFocusChanged { backFocused = it.isFocused }
+                    .clickable(onClick = back),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = if (backFocused) Color.Black else Color.White,
+                    modifier = Modifier.size(m.d(19.dp)),
+                )
+            }
+        }
         Row(
             Modifier
                 .align(Alignment.BottomStart)

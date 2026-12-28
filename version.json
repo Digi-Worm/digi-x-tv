@@ -1,8 +1,8 @@
 {
-  "versionName": "2.4.3",
-  "versionCode": 35,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.3-b35/DigiX-TV-v2.4.3-b35.apk",
-  "sha256": "9b733b63e2ea09f551b95216bda483ea0f39d65f87b0fd64b9e0b0d4c8ee888a",
-  "sizeBytes": 39256070,
-  "notes": "Series playback fix: added Next Episode button (plus MediaNext remote key), Up Next 8s cancellable countdown with an Auto-play next episode toggle in Settings, and per-episode progress keys so finishing one episode never skips the next. Installs in place."
+  "versionName": "2.4.4",
+  "versionCode": 36,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.4-b36/DigiX-TV-v2.4.4-b36.apk",
+  "sha256": "b77dff98b68718761b2b9eb5dad5ca8082fe641ae98be3d1950bdae79bcd36dd",
+  "sizeBytes": 39261826,
+  "notes": "Smooth instant playback & Back buttons: fixed false HTTP 503 torrent switching loop, gated undecodable watchdog on head piece, tuned cold-start watchdog and single-source prewarm on slower lines, parked handles instead of removing them, and added Back/Close buttons to Detail, Player (incl. loading & error overlays), and CastSheet. Installs in place."
 }

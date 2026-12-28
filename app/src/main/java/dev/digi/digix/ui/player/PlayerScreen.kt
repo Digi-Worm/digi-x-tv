@@ -28,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.Icons.Default
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.HighQuality
@@ -124,7 +125,7 @@ private const val MAX_AUTO_SWITCHES = 6
  * The torrent server waits per piece on demand, so a short head start beats a
  * long "fully buffered" wait: decoding starts while the swarm still delivers.
  */
-private const val PREFETCH_HEAD_START_MS = 2_500L
+private const val PREFETCH_HEAD_START_MS = 4_000L
 private const val SEEK_STEP_MS = 10_000L
 private val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
 
@@ -231,6 +232,10 @@ private fun PlaybackException.isTransientSourceError(): Boolean = when (errorCod
     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
     PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
     PlaybackException.ERROR_CODE_TIMEOUT -> true
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+        val http = cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+        http?.responseCode == 503 || http?.responseCode == 429
+    }
     else -> false
 }
 
@@ -288,6 +293,7 @@ fun PlayerScreen(
     initialAudioLanguage: String? = null,
     onAudioLanguageChanged: ((String?) -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
+    onBack: (() -> Unit)? = null,
     onProgress: (Long) -> Unit,
     onEnded: () -> Unit,
 ) {
@@ -359,6 +365,7 @@ fun PlayerScreen(
     val loadingNextState = rememberUpdatedState(loadingNextEpisode)
     val onNextEpisodeState = rememberUpdatedState(onNextEpisode)
     val onEndedState = rememberUpdatedState(onEnded)
+    val onBackState = rememberUpdatedState(onBack ?: onEnded)
     val onProgressState = rememberUpdatedState(onProgress)
     LaunchedEffect(hasNextEpisode) {
         if (!hasNextEpisode && focusedControl == Control.Next) {
@@ -416,7 +423,9 @@ fun PlayerScreen(
             // and never for a stream this session already failed: the old code
             // could bounce from a failed source to the warm copy of the same
             // failed source and back, which looked like endless stream switching.
-            if (isAutoAdaptive && currentStream.url.isNullOrBlank() && isTorrent) {
+            if (isAutoAdaptive && currentStream.url.isNullOrBlank() && isTorrent &&
+                !torrentEngine.isReady(currentStream.infoHash!!)
+            ) {
                 val warm = allStreams
                     .audioCandidates(preferredAudioLanguage, networkKbpsState.value)
                     .filter { !it.infoHash.isNullOrBlank() }
@@ -919,18 +928,25 @@ fun PlayerScreen(
         if (resolvedUrl == null || hasStartedPlaying || !isAutoAdaptive) return@LaunchedEffect
         if (currentStream.infoHash.isNullOrBlank()) return@LaunchedEffect
         val startedOn = currentStream.failKey()
-        delay(15_000)
+        // Quick bail only when the swarm is completely empty (0 peers & 0 B/s)
+        delay(12_000)
         if (currentStream.failKey() != startedOn || hasStartedPlaying) return@LaunchedEffect
-        // Still on the same source, still not playing, still no real throughput.
-        //
-        // Health must be judged by download rate, not by `progress`. Progress is the
-        // completion of the whole torrent, so a 141-minute movie sits at well under
-        // 1% for a long time even while streaming perfectly - checking it caused the
-        // watchdog to abandon healthy sources. A live swarm delivers hundreds of
-        // KB/s; a starved one delivers nothing.
-        val rate = torrentEngine.state.value.downloadRate
-        val progressed = rate > 60_000 || torrentEngine.state.value.progress > 0.02f
-        if (progressed || !isBuffering) return@LaunchedEffect
+        val earlyEngine = torrentEngine.state.value
+        val earlyDead = earlyEngine.peers == 0 && earlyEngine.downloadRate == 0 &&
+            !torrentEngine.hasHeadPiece() && durationMs == 0L && isBuffering
+        if (!earlyDead) {
+            // Swarm has peers or bytes moving — give it up to 25s total to ramp
+            // on slower TV Wi-Fi lines instead of hopping back to a cold swarm.
+            delay(13_000)
+            if (currentStream.failKey() != startedOn || hasStartedPlaying) return@LaunchedEffect
+            val rate = torrentEngine.state.value.downloadRate
+            val peers = torrentEngine.state.value.peers
+            val alive = rate > 40_000 ||
+                (peers >= 2 && torrentEngine.hasHeadPiece()) ||
+                durationMs > 0L ||
+                torrentEngine.state.value.progress > 0.02f
+            if (alive || !isBuffering) return@LaunchedEffect
+        }
 
         failedStreamKeys.add(startedOn)
         val fallback = nextFallback(preferFallback = true)
@@ -955,33 +971,29 @@ fun PlayerScreen(
     // Undecodable-file watchdog.
     //
     // Distinct from the cold-start watchdog above, which only fires when the swarm
-    // is starved. This one covers the opposite failure: the swarm is perfect but
-    // the picture never appears. Measured on this TV with a 1080p 10-bit x265
-    // release - 1.4 MB/s and 15 peers, yet the deck read 00:00 / --:-- forever
-    // while MediaCodec logged a continuous "drop frame" loop. Duration stays
-    // unknown because the container is parsed but no frame is ever produced.
-    //
-    // Symptom signature: torrent downloading healthily, no duration, no position
-    // progress, still buffering. If that holds for 12s the file cannot be decoded
-    // by this hardware, so stop retrying it and move to a source that can play.
+    // is starved. This one covers the opposite failure: the container head arrived
+    // and bytes are pouring in, yet no duration or video frame is ever produced
+    // (for example an unsupported 10-bit x265 file). Gating on hasHeadPiece()
+    // prevents falsely abandoning a healthy torrent whose piece 0 is still arriving.
     LaunchedEffect(currentStream, resolvedUrl, prepareNonce, hasStartedPlaying, isAutoAdaptive) {
         if (resolvedUrl == null || hasStartedPlaying || !isAutoAdaptive) return@LaunchedEffect
         if (currentStream.infoHash.isNullOrBlank()) return@LaunchedEffect
         val watched = currentStream.failKey()
-        delay(12_000)
+        delay(18_000)
         // Only act if we are still on the same source and it still has not begun.
         if (currentStream.failKey() != watched || hasStartedPlaying) return@LaunchedEffect
         if (maxPositionMs > 1_000L || durationMs > 0L) return@LaunchedEffect
         if (!isBuffering) return@LaunchedEffect
 
-        // The swarm must be healthy, otherwise the cold-start watchdog owns this.
+        // The head piece must actually be on disk and the swarm healthy; otherwise
+        // the file hasn't even had a chance to be parsed by ExoPlayer yet.
         val engine = torrentEngine.state.value
-        val swarmHealthy = engine.downloadRate > 200_000 || engine.peers >= 4
+        val swarmHealthy = torrentEngine.hasHeadPiece() && engine.downloadRate > 200_000
         if (!swarmHealthy) return@LaunchedEffect
 
         Log.w(
             "PlayerScreen",
-            "undecodable source: no duration/frames after 12s despite ${engine.downloadRate / 1024}KB/s " +
+            "undecodable source: no duration/frames after 18s despite head piece + ${engine.downloadRate / 1024}KB/s " +
                 "and ${engine.peers} peers - switching",
         )
         failedStreamKeys.add(watched)
@@ -1615,61 +1627,82 @@ fun PlayerScreen(
                 },
         )
 
-        // Title + status, top left
+        // Title + status + Back button, top left (stays visible while preparing so
+        // touch/mouse users can always leave a loading screen).
         AnimatedVisibility(
-            visible = overlayVisible && !preparing && error == null,
+            visible = (overlayVisible || preparing) && error == null,
             enter = fadeIn(animationSpec = tween(300, easing = FastOutSlowInEasing)),
             exit = fadeOut(animationSpec = tween(300, easing = FastOutSlowInEasing)),
             modifier = Modifier.align(Alignment.TopStart),
         ) {
             val m = uiMetrics()
-            Column(
+            Row(
                 Modifier
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent))
                     )
                     .padding(horizontal = m.d(20.dp), vertical = m.d(11.dp)),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    title ?: currentStream.displayName,
-                    color = OnBg,
-                    fontSize = m.f(15f),
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val format = tracks.videoFormat()
-                val audio = tracks.selectedAudioFormat()
-                if (format != null || audio != null || isTorrent) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        videoBadge(format, audio)?.let { label ->
+                Box(
+                    Modifier
+                        .size(m.d(34.dp))
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .border(m.d(1.dp), Color.White.copy(alpha = 0.25f), CircleShape)
+                        .clickable { onBackState.value() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = Color.White,
+                        modifier = Modifier.size(m.d(18.dp)),
+                    )
+                }
+                Spacer(Modifier.width(m.d(12.dp)))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        title ?: currentStream.displayName,
+                        color = OnBg,
+                        fontSize = m.f(15f),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val format = tracks.videoFormat()
+                    val audio = tracks.selectedAudioFormat()
+                    if (format != null || audio != null || isTorrent) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            videoBadge(format, audio)?.let { label ->
+                                Text(
+                                    label,
+                                    color = Accent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Accent.copy(alpha = 0.14f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Text(
-                                label,
-                                color = Accent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(Accent.copy(alpha = 0.14f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                // Download throughput is the meaningful health figure
+                                // here. Torrent "progress" is completion of the whole
+                                // file, so a feature that is streaming perfectly still
+                                // reads 0% - which looked like a fault on screen.
+                                if (isTorrent) {
+                                    val mbps = engineState.downloadRate / 1024f / 1024f
+                                    "%.1f MB/s  /  %d peers".format(mbps, engineState.peers)
+                                } else {
+                                    "Screen: ${ASPECT_MODES[aspectIndex].second}"
+                                },
+                                color = Muted,
+                                fontSize = 12.sp,
                             )
-                            Spacer(Modifier.width(8.dp))
                         }
-                        Text(
-                            // Download throughput is the meaningful health figure
-                            // here. Torrent "progress" is completion of the whole
-                            // file, so a feature that is streaming perfectly still
-                            // reads 0% - which looked like a fault on screen.
-                            if (isTorrent) {
-                                val mbps = engineState.downloadRate / 1024f / 1024f
-                                "%.1f MB/s  /  %d peers".format(mbps, engineState.peers)
-                            } else {
-                                "Screen: ${ASPECT_MODES[aspectIndex].second}"
-                            },
-                            color = Muted,
-                            fontSize = 12.sp,
-                        )
                     }
                 }
             }
@@ -2051,8 +2084,37 @@ fun PlayerScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(it, color = OnBg, fontSize = em.f(15f), maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(em.d(14.dp)))
-                        Text("Press Back to return", color = Muted, fontSize = em.f(11.5f))
+                        Spacer(Modifier.height(em.d(16.dp)))
+                        Row(horizontalArrangement = Arrangement.spacedBy(em.d(10.dp))) {
+                            val hasAlt = allStreams.any { s ->
+                                !s.sameSource(currentStream) && s.failKey() !in failedStreamKeys
+                            }
+                            if (hasAlt) {
+                                ControlChip(
+                                    label = "Try next source",
+                                    selected = true,
+                                    onClick = {
+                                        failedStreamKeys.add(currentStream.failKey())
+                                        autoSwitches = 0
+                                        val alt = nextFallback(preferFallback = true)
+                                            ?: allStreams.firstOrNull { s -> s.failKey() !in failedStreamKeys }
+                                        if (alt != null) {
+                                            error = null
+                                            isBuffering = true
+                                            retries = 0
+                                            currentStream = alt
+                                        } else {
+                                            onBackState.value()
+                                        }
+                                    },
+                                )
+                            }
+                            ControlChip(
+                                label = "Back",
+                                selected = !hasAlt,
+                                onClick = { onBackState.value() },
+                            )
+                        }
                     }
                 }
             }

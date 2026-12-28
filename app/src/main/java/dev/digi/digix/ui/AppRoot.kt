@@ -641,6 +641,14 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                     vm.publishCastStatus(null, 0L, 0L, false)
                     playing = null
                 },
+                onBack = {
+                    activeCast = null
+                    playingVideo = null
+                    loadingNextEpisode = false
+                    vm.clearStream()
+                    vm.publishCastStatus(null, 0L, 0L, false)
+                    playing = null
+                },
             )
         }
         return
@@ -691,6 +699,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                         },
                         onToggleLibrary = { vm.toggleLibrary(it) },
                         onAudioLanguageChange = { detailAudioLanguage = it },
+                        onBack = { inDetail = false },
                         // Only touch devices get a cast affordance: a TV casting
                         // to itself is meaningless.
                         onCastRequest = if (castController != null) {

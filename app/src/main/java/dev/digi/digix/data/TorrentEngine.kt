@@ -203,6 +203,18 @@ class TorrentEngine : AlertListener {
     }
 
     /**
+     * True when the first piece of the active playable file has been downloaded.
+     * Watchdogs use this to avoid calling a still-downloading torrent "undecodable".
+     */
+    fun hasHeadPiece(): Boolean {
+        val h = handle ?: return false
+        val info = runCatching { h.torrentFile() }.getOrNull() ?: return false
+        val idx = (playableFileIdx ?: 0).coerceIn(0, (info.files().numFiles() - 1).coerceAtLeast(0))
+        val firstPiece = (info.files().fileOffset(idx) / info.pieceLength()).toInt()
+        return runCatching { h.havePiece(firstPiece) }.getOrDefault(false)
+    }
+
+    /**
      * Stop every torrent except the one that should be playing.
      *
      * libtorrent shares one connection and peer budget across all its torrents, so
@@ -344,7 +356,10 @@ class TorrentEngine : AlertListener {
 
             val existing = runCatching { session?.find(hash) }.getOrNull()
             if (existing == null) {
-                handle?.let { h -> runCatching { session?.remove(h) } }
+                // Park the previous handle instead of removing it so metadata and
+                // partial pieces survive if the viewer switches back, while still
+                // freeing 100% of peer slots and bandwidth immediately.
+                pruneInactive(keep = null)
                 handle = null
                 _state.value = TorrentUiState()
 
@@ -417,21 +432,31 @@ class TorrentEngine : AlertListener {
             val prewarmed = runCatching {
                 session?.find(hash)?.let { runCatching { it.torrentFile() }.getOrNull() != null }
             }.getOrNull() == true
-            val metadataDeadline = System.currentTimeMillis() + if (prewarmed) 1_500 else 8_000
+            var metadataDeadline = System.currentTimeMillis() + if (prewarmed) 1_500 else 8_000
+            var extendedForPeers = false
             var ticks = 0
             var lastAnnounce = System.currentTimeMillis()
             while (System.currentTimeMillis() < metadataDeadline) {
                 h = runCatching { session?.find(hash) }.getOrNull()
                 val st = runCatching { h?.status() }.getOrNull()
                 if (st != null) {
+                    val peerCount = st.numPeers()
                     _state.value = _state.value.copy(
-                        peers = st.numPeers(),
+                        peers = peerCount,
                         downloadRate = st.downloadRate(),
                         progress = st.progress(),
                     )
                     if (runCatching { st.hasMetadata() }.getOrDefault(false)) {
-                        Log.i(TAG, "metadata ready after ${ticks * 100}ms (peers=${st.numPeers()})")
+                        Log.i(TAG, "metadata ready after ${ticks * 100}ms (peers=$peerCount)")
                         break
+                    }
+                    // If peers are already connected as the deadline nears, give
+                    // the metadata handshake a short grace instead of restarting.
+                    if (!extendedForPeers && peerCount > 0 &&
+                        metadataDeadline - System.currentTimeMillis() < 1_000L
+                    ) {
+                        metadataDeadline += 4_000L
+                        extendedForPeers = true
                     }
                 }
                 if (System.currentTimeMillis() - lastAnnounce > 3_000) {
@@ -556,6 +581,7 @@ class TorrentEngine : AlertListener {
         runCatching { session?.find(hash) }.getOrNull()
             ?.let { prewarmedHandles[infoHash.lowercase()] = it }
 
+        val hashKey = infoHash.lowercase()
         applyTrackers(hash, announces)
         Log.i(TAG, "prewarm active for $infoHash with ${announces.size} trackers")
         // Metadata is 2-20 KB. Pulling it here - while the viewer is still reading
@@ -565,11 +591,14 @@ class TorrentEngine : AlertListener {
             val deadline = System.currentTimeMillis() + PREWARM_METADATA_BUDGET_MS
             var announced = System.currentTimeMillis()
             while (System.currentTimeMillis() < deadline && running) {
-                val h = runCatching { session?.find(hash) }.getOrNull() ?: break
+                // Exit cleanly if pruneInactive() parked this handle so we never
+                // mark an interrupted prewarm as dead metadata.
+                if (!prewarmedHandles.containsKey(hashKey)) return@Thread
+                val h = runCatching { session?.find(hash) }.getOrNull() ?: return@Thread
                 if (runCatching { h.status().hasMetadata() }.getOrDefault(false)) {
-                    val info = runCatching { h.torrentFile() }.getOrNull() ?: break
+                    val info = runCatching { h.torrentFile() }.getOrNull() ?: return@Thread
                     val files = info.files()
-                    val target = fileIdx.coerceIn(0, (files.numFiles() - 1).coerceAtLeast(0))
+                    val target = resolvePlayableIndex(info, fileIdx)
                     for (i in 0 until files.numFiles()) {
                         runCatching {
                             h.filePriority(
@@ -595,8 +624,8 @@ class TorrentEngine : AlertListener {
                         h.setPieceDeadline(fileEndPiece, 0)
                     }
                     Log.i(TAG, "prewarm metadata + head pieces ready for $infoHash")
-                    deadMetadata.remove(infoHash.lowercase())
-                    break
+                    deadMetadata.remove(hashKey)
+                    return@Thread
                 }
                 // Keep the DHT/tracker search alive; a single announce often goes
                 // out before any DHT node answers, and then nothing is retried.
@@ -610,9 +639,11 @@ class TorrentEngine : AlertListener {
                 }
                 Thread.sleep(150)
             }
-            // Timed out without metadata: this source is dead, don't retry it.
-            if (running && runCatching { session?.find(hash)?.status()?.hasMetadata() }.getOrNull() != true) {
-                deadMetadata.add(infoHash.lowercase())
+            // Only blacklist if this prewarm was still active when it timed out.
+            if (running && prewarmedHandles.containsKey(hashKey) &&
+                runCatching { session?.find(hash)?.status()?.hasMetadata() }.getOrNull() != true
+            ) {
+                deadMetadata.add(hashKey)
                 Log.w(TAG, "prewarm could not find metadata for $infoHash - marking dead")
             }
         }, "prewarm-worker").apply { isDaemon = true; start() }
@@ -840,19 +871,23 @@ class TorrentEngine : AlertListener {
             val pieceLen = info.pieceLength()
             val file = File(rootDir, files.filePath(idx))
 
-            // Refuse to serve a hollowed-out payload. If libtorrent claims the head
-            // piece is present but the file on disk opens with zeros, sending it
-            // would hand ExoPlayer an unparseable stream (it reports
-            // UnrecognizedInputFormatException) and the player would spend the next
-            // minute cycling through sources that fail the same way. Ask for a
-            // recheck instead, and fail the request so the player retries later.
-            if (start == 0L && !headLooksReal(file)) {
-                Log.w(TAG, "refusing to serve: ${file.name} head is zeros despite piece being present")
-                if (runCatching { h.havePiece((fileOffset / pieceLen).toInt()) }.getOrDefault(false)) {
-                    runCatching { h.forceRecheck() }
+            // Refuse to serve a hollowed-out payload ONLY when libtorrent claims
+            // the head piece is already complete while the file on disk is still
+            // zeros. Previously this returned HTTP 503 whenever piece 0 was
+            // still downloading, causing ExoPlayer to treat every healthy cold
+            // torrent as failed and endlessly switch sources!
+            if (start == 0L) {
+                val firstPiece = (fileOffset / pieceLen).toInt()
+                if (!runCatching { h.havePiece(firstPiece) }.getOrDefault(false)) {
+                    // Wait for the head piece to arrive before verifying magic bytes.
+                    awaitBytes(h, pieceLen, fileOffset)
                 }
-                writeHead(out, 503, "Service Unavailable", "text/plain", 0, null)
-                return
+                if (runCatching { h.havePiece(firstPiece) }.getOrDefault(false) && !headLooksReal(file)) {
+                    Log.w(TAG, "refusing to serve: ${file.name} head is zeros despite piece being present")
+                    runCatching { h.forceRecheck() }
+                    writeHead(out, 503, "Service Unavailable", "text/plain", 0, null)
+                    return
+                }
             }
 
             // Send the HTTP header immediately so ExoPlayer does not time-out waiting for headers.
@@ -920,21 +955,21 @@ class TorrentEngine : AlertListener {
         if (runCatching { h.havePiece(piece) }.getOrDefault(false)) return true
 
         val numPieces = runCatching { h.torrentFile().numPieces() }.getOrDefault(piece + 1)
-        // Sliding lookahead window: prioritize the current piece and the next 8 so the
-        // download stays ahead of the player's read head.
+        // Sliding lookahead window: prioritize the current piece and the next 12 so the
+        // download stays ahead of the player's read head without starving piece 0.
         runCatching {
             h.piecePriority(piece, org.libtorrent4j.Priority.TOP_PRIORITY)
             h.setPieceDeadline(piece, 0)
-            for (ahead in 1..8) {
+            for (ahead in 1..12) {
                 val nextP = piece + ahead
                 if (nextP < numPieces && !h.havePiece(nextP)) {
                     h.piecePriority(nextP, org.libtorrent4j.Priority.DEFAULT)
-                    h.setPieceDeadline(nextP, ahead * 800)
+                    h.setPieceDeadline(nextP, ahead * 500)
                 }
             }
         }
 
-        val deadline = System.currentTimeMillis() + 15_000
+        val deadline = System.currentTimeMillis() + 25_000
         var nextReset = System.currentTimeMillis() + 500
         while (System.currentTimeMillis() < deadline && running) {
             if (runCatching { h.havePiece(piece) }.getOrDefault(false)) return true

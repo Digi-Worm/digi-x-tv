@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -162,14 +163,35 @@ fun CastSheet(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = m.d(20.dp), vertical = m.d(18.dp)),
             ) {
-                Text(
-                    text = "This device · $deviceName",
-                    color = MutedDim,
-                    fontSize = m.f(10f),
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "This device · $deviceName",
+                        color = MutedDim,
+                        fontSize = m.f(10f),
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        Modifier
+                            .size(m.d(30.dp))
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close",
+                            tint = OnBg,
+                            modifier = Modifier.size(m.d(16.dp)),
+                        )
+                    }
+                }
                 Spacer(Modifier.height(m.d(6.dp)))
                 Text(
                     text = "Cast to TV",

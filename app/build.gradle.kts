@@ -26,11 +26,11 @@ android {
         applicationId = "dev.digi.digix"
         minSdk = 24
         targetSdk = 34
-        // Build 35: Next Episode button in player (plus MediaNext remote key),
-        // Up Next 8s countdown with Settings toggle, and per-episode progress
-        // keys so finishing one episode never skips the next.
-        versionCode = 35
-        versionName = "2.4.3"
+        // Build 36: Eliminate false HTTP 503 torrent switching loop, smarter
+        // cold-start/undecodable watchdogs, single-source prewarm on slower
+        // connections, plus visible Back buttons on Detail, Player, and CastSheet.
+        versionCode = 36
+        versionName = "2.4.4"
 
         ndk {
             // TCL / budget Android TVs are 32-bit armv7, so the v7a libtorrent
