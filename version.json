@@ -1,8 +1,8 @@
 {
-  "versionName": "2.4.2",
-  "versionCode": 34,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.2-b34/DigiX-TV-v2.4.2-b34.apk",
-  "sha256": "6987f8cce084ebbf29eeaa1ba312ab57021320ed13c814ab85d5fefd487ea451",
-  "sizeBytes": 39239798,
-  "notes": "Cast video fix: Chromecast wait raised 10s -> 45s for slow phone-served MKV starts (no false error), black-intro guidance, plus build 33 background-cast fix. Installs in place."
+  "versionName": "2.4.3",
+  "versionCode": 35,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.3-b35/DigiX-TV-v2.4.3-b35.apk",
+  "sha256": "9b733b63e2ea09f551b95216bda483ea0f39d65f87b0fd64b9e0b0d4c8ee888a",
+  "sizeBytes": 39256070,
+  "notes": "Series playback fix: added Next Episode button (plus MediaNext remote key), Up Next 8s cancellable countdown with an Auto-play next episode toggle in Settings, and per-episode progress keys so finishing one episode never skips the next. Installs in place."
 }

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
 
 import androidx.compose.material.icons.filled.Subtitles
@@ -233,10 +234,13 @@ private fun PlaybackException.isTransientSourceError(): Boolean = when (errorCod
     else -> false
 }
 
+private const val NEXT_EPISODE_COUNTDOWN_SECONDS = 8
+
 private enum class Control(val label: String) {
     Rewind("10s back"),
     PlayPause("Play"),
     Forward("10s ahead"),
+    Next("Next"),
     Audio("Audio"),
     Subtitles("Subtitles"),
     Quality("Quality"),
@@ -278,6 +282,12 @@ fun PlayerScreen(
     torrentEngine: TorrentEngine,
     title: String? = null,
     startPositionMs: Long = 0L,
+    nextEpisodeLabel: String? = null,
+    autoPlayNextEnabled: Boolean = true,
+    loadingNextEpisode: Boolean = false,
+    initialAudioLanguage: String? = null,
+    onAudioLanguageChanged: ((String?) -> Unit)? = null,
+    onNextEpisode: (() -> Unit)? = null,
     onProgress: (Long) -> Unit,
     onEnded: () -> Unit,
 ) {
@@ -296,8 +306,11 @@ fun PlayerScreen(
     var hudNotification by remember { mutableStateOf<String?>(null) }
     var hasStartedPlaying by remember { mutableStateOf(false) }
     var autoDowngraded by remember { mutableStateOf(false) }
-    // Audio language the viewer asked for. Kept across source/quality switches.
-    var preferredAudioLanguage by remember { mutableStateOf<String?>(null) }
+    // Audio language the viewer asked for. Kept across source/quality switches and episodes.
+    var preferredAudioLanguage by remember { mutableStateOf(initialAudioLanguage) }
+    LaunchedEffect(preferredAudioLanguage) {
+        onAudioLanguageChanged?.invoke(preferredAudioLanguage)
+    }
     // "streamKey|language" for which the embedded-track auto-selection already
     // ran. Without this the 500 ms tracks ticker kept re-applying the old
     // preferred language and reverted an explicit internal-track choice.
@@ -327,12 +340,31 @@ fun PlayerScreen(
     // Overlay state machine
     var overlayVisible by remember { mutableStateOf(true) }
     var seekFocused by remember { mutableStateOf(true) }
-    var controlIndex by remember { mutableIntStateOf(1) }
+    var focusedControl by remember { mutableStateOf(Control.PlayPause) }
+    val controlIndex = focusedControl.ordinal
     var panel by remember { mutableStateOf(Panel.None) }
     var panelIndex by remember { mutableIntStateOf(0) }
     var tracks by remember { mutableStateOf(Tracks.EMPTY) }
     var speed by remember { mutableFloatStateOf(1f) }
     var aspectIndex by remember { mutableIntStateOf(0) }
+    val hasNextEpisode = nextEpisodeLabel != null && onNextEpisode != null
+    val visibleControls = remember(hasNextEpisode) {
+        Control.entries.filter { it != Control.Next || hasNextEpisode }
+    }
+    var nextCountdownSec by remember { mutableStateOf<Int?>(null) }
+    var nextCancelled by remember { mutableStateOf(false) }
+    var upNextFocusIndex by remember { mutableIntStateOf(0) }
+    val hasNextEpisodeState = rememberUpdatedState(hasNextEpisode)
+    val autoPlayNextState = rememberUpdatedState(autoPlayNextEnabled)
+    val loadingNextState = rememberUpdatedState(loadingNextEpisode)
+    val onNextEpisodeState = rememberUpdatedState(onNextEpisode)
+    val onEndedState = rememberUpdatedState(onEnded)
+    val onProgressState = rememberUpdatedState(onProgress)
+    LaunchedEffect(hasNextEpisode) {
+        if (!hasNextEpisode && focusedControl == Control.Next) {
+            focusedControl = Control.PlayPause
+        }
+    }
 
     val focusRequester = remember { FocusRequester() }
     val isTorrent = !currentStream.infoHash.isNullOrBlank()
@@ -608,7 +640,12 @@ fun PlayerScreen(
                     // Use maxPositionMs (not positionMs) because ExoPlayer resets currentPosition
                     // to 0 when state=ENDED, which would defeat the "already played" guard.
                     if (hasStartedPlaying && maxPositionMs > 5_000L) {
-                        onEnded()
+                        if (hasNextEpisodeState.value && autoPlayNextState.value && !nextCancelled && !loadingNextState.value) {
+                            upNextFocusIndex = 0
+                            nextCountdownSec = NEXT_EPISODE_COUNTDOWN_SECONDS
+                        } else if (!loadingNextState.value) {
+                            onEndedState.value()
+                        }
                     } else if (isAutoAdaptive) {
                         // Delay 3s before switching — ExoPlayer sometimes fires ENDED then
                         // immediately transitions to READY on its own (HTTP reconnect).
@@ -972,13 +1009,41 @@ fun PlayerScreen(
         }
     }
 
+    // Auto-play countdown between series episodes.
+    LaunchedEffect(nextCountdownSec, loadingNextEpisode) {
+        if (loadingNextEpisode) {
+            nextCountdownSec = null
+            return@LaunchedEffect
+        }
+        val sec = nextCountdownSec ?: return@LaunchedEffect
+        if (sec <= 0) {
+            nextCountdownSec = null
+            onProgressState.value(exoPlayer.currentPosition.coerceAtLeast(maxPositionMs))
+            exoPlayer.pause()
+            onNextEpisodeState.value?.invoke()
+        } else {
+            delay(1_000L)
+            if (nextCountdownSec == sec) {
+                nextCountdownSec = sec - 1
+            }
+        }
+    }
+
+    // Silence current audio immediately while streams for the next episode load.
+    LaunchedEffect(loadingNextEpisode) {
+        if (loadingNextEpisode) {
+            nextCountdownSec = null
+            runCatching { exoPlayer.pause() }
+        }
+    }
+
     // Auto-hide overlay after 5s when playing with no panel open.
     // The LaunchedEffect restarts whenever overlayVisible changes (key press sets it true → resets timer).
-    LaunchedEffect(overlayVisible, panel, isPlaying, isBuffering, seekFocused) {
-        if (overlayVisible && panel == Panel.None && isPlaying && !isBuffering && !seekFocused) {
+    LaunchedEffect(overlayVisible, panel, isPlaying, isBuffering, seekFocused, nextCountdownSec, loadingNextEpisode) {
+        if (overlayVisible && panel == Panel.None && isPlaying && !isBuffering && !seekFocused && nextCountdownSec == null && !loadingNextEpisode) {
             delay(5_000)
             // Re-check: only hide if still in the same state
-            if (isPlaying && !isBuffering && panel == Panel.None) {
+            if (isPlaying && !isBuffering && panel == Panel.None && nextCountdownSec == null && !loadingNextEpisode) {
                 overlayVisible = false
                 seekFocused = true  // reset to seekbar row when overlay hides
             }
@@ -987,8 +1052,13 @@ fun PlayerScreen(
 
     LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
 
-    BackHandler(enabled = panel != Panel.None || overlayVisible) {
+    BackHandler(enabled = nextCountdownSec != null || panel != Panel.None || overlayVisible) {
         when {
+            nextCountdownSec != null -> {
+                nextCancelled = true
+                nextCountdownSec = null
+                onEndedState.value()
+            }
             panel != Panel.None -> panel = Panel.None
             overlayVisible -> overlayVisible = false
         }
@@ -1276,6 +1346,14 @@ fun PlayerScreen(
         when (control) {
             Control.Rewind -> seekBy(exoPlayer, -SEEK_STEP_MS)
             Control.Forward -> seekBy(exoPlayer, SEEK_STEP_MS)
+            Control.Next -> {
+                val callback = onNextEpisodeState.value ?: return
+                nextCountdownSec = null
+                onProgressState.value(exoPlayer.currentPosition.coerceAtLeast(maxPositionMs))
+                exoPlayer.pause()
+                callback()
+                return
+            }
             Control.PlayPause -> {
                 if (exoPlayer.isPlaying) exoPlayer.pause() else {
                     if (exoPlayer.playbackState == Player.STATE_IDLE) exoPlayer.prepare()
@@ -1354,6 +1432,33 @@ fun PlayerScreen(
             .focusable()
             .onKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+                if (loadingNextEpisode) {
+                    return@onKeyEvent ev.key != Key.Back && ev.key != Key.Escape
+                }
+                if (nextCountdownSec != null) {
+                    return@onKeyEvent when (ev.key) {
+                        Key.DirectionLeft -> { upNextFocusIndex = 0; true }
+                        Key.DirectionRight -> { upNextFocusIndex = 1; true }
+                        Key.DirectionCenter, Key.Enter -> {
+                            if (upNextFocusIndex == 0) {
+                                activateControl(Control.Next)
+                            } else {
+                                nextCancelled = true
+                                nextCountdownSec = null
+                                onEndedState.value()
+                            }
+                            true
+                        }
+                        Key.Back, Key.Escape -> {
+                            nextCancelled = true
+                            nextCountdownSec = null
+                            onEndedState.value()
+                            true
+                        }
+                        Key.MediaNext -> { activateControl(Control.Next); true }
+                        else -> true
+                    }
+                }
                 // Every key press resets the auto-hide timer
                 // Back/Escape is handled specially below and does NOT set overlayVisible = true
                 val isBackKey = ev.key == Key.Back || ev.key == Key.Escape
@@ -1406,7 +1511,8 @@ fun PlayerScreen(
                         Key.DirectionLeft -> {
                             if (!seekFocused) {
                                 // Navigate left through control buttons
-                                controlIndex = (controlIndex - 1).coerceAtLeast(0)
+                                val pos = visibleControls.indexOf(focusedControl).coerceAtLeast(0)
+                                focusedControl = visibleControls[(pos - 1).coerceAtLeast(0)]
                             } else {
                                 // Seek backward
                                 seekBy(exoPlayer, -SEEK_STEP_MS)
@@ -1416,7 +1522,8 @@ fun PlayerScreen(
                         Key.DirectionRight -> {
                             if (!seekFocused) {
                                 // Navigate right through control buttons
-                                controlIndex = (controlIndex + 1).coerceAtMost(Control.entries.lastIndex)
+                                val pos = visibleControls.indexOf(focusedControl).coerceAtLeast(0)
+                                focusedControl = visibleControls[(pos + 1).coerceAtMost(visibleControls.lastIndex)]
                             } else {
                                 // Seek forward
                                 seekBy(exoPlayer, SEEK_STEP_MS)
@@ -1426,7 +1533,7 @@ fun PlayerScreen(
                         Key.DirectionCenter, Key.Enter -> {
                             if (!seekFocused) {
                                 // Activate the highlighted control button
-                                activateControl(Control.entries[controlIndex])
+                                activateControl(focusedControl)
                             } else {
                                 // OK on seekbar = toggle play/pause
                                 activateControl(Control.PlayPause)
@@ -1436,6 +1543,14 @@ fun PlayerScreen(
                         Key.MediaPlayPause -> { activateControl(Control.PlayPause); true }
                         Key.MediaRewind, Key.MediaStepBackward -> { seekBy(exoPlayer, -SEEK_STEP_MS); true }
                         Key.MediaFastForward, Key.MediaStepForward -> { seekBy(exoPlayer, SEEK_STEP_MS); true }
+                        Key.MediaNext -> {
+                            if (hasNextEpisode) {
+                                activateControl(Control.Next)
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         Key.Back, Key.Escape -> {
                             // overlayVisible was NOT set to true for Back key (see above)
                             // If overlay is currently visible, hide it and consume; else let BackHandler exit
@@ -1668,10 +1783,10 @@ fun PlayerScreen(
                         TransportButton(
                             icon = Icons.Filled.Replay10,
                             label = "Back 10 seconds",
-                            selected = overlayVisible && !seekFocused && controlIndex == Control.Rewind.ordinal,
+                            selected = overlayVisible && !seekFocused && focusedControl == Control.Rewind,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Rewind.ordinal
+                                focusedControl = Control.Rewind
                                 activateControl(Control.Rewind)
                             },
                         )
@@ -1679,23 +1794,38 @@ fun PlayerScreen(
                             icon = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             label = if (isPlaying) "Pause" else "Play",
                             primary = true,
-                            selected = overlayVisible && !seekFocused && controlIndex == Control.PlayPause.ordinal,
+                            selected = overlayVisible && !seekFocused && focusedControl == Control.PlayPause,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.PlayPause.ordinal
+                                focusedControl = Control.PlayPause
                                 activateControl(Control.PlayPause)
                             },
                         )
                         TransportButton(
                             icon = Icons.Filled.Forward10,
                             label = "Forward 10 seconds",
-                            selected = overlayVisible && !seekFocused && controlIndex == Control.Forward.ordinal,
+                            selected = overlayVisible && !seekFocused && focusedControl == Control.Forward,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Forward.ordinal
+                                focusedControl = Control.Forward
                                 activateControl(Control.Forward)
                             },
                         )
+                        if (hasNextEpisode) {
+                            DeckPill(
+                                icon = Icons.Filled.SkipNext,
+                                label = "Next episode",
+                                value = "Next $nextEpisodeLabel",
+                                index = Control.Next.ordinal,
+                                controlIndex = controlIndex,
+                                active = overlayVisible && !seekFocused,
+                                onClick = {
+                                    seekFocused = false
+                                    focusedControl = Control.Next
+                                    activateControl(Control.Next)
+                                },
+                            )
+                        }
                     }
 
                     Spacer(Modifier.weight(1f))
@@ -1719,7 +1849,7 @@ fun PlayerScreen(
                             active = overlayVisible && !seekFocused,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Audio.ordinal
+                                focusedControl = Control.Audio
                                 activateControl(Control.Audio)
                             },
                         )
@@ -1732,7 +1862,7 @@ fun PlayerScreen(
                             active = overlayVisible && !seekFocused,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Subtitles.ordinal
+                                focusedControl = Control.Subtitles
                                 activateControl(Control.Subtitles)
                             },
                         )
@@ -1745,7 +1875,7 @@ fun PlayerScreen(
                             active = overlayVisible && !seekFocused,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Quality.ordinal
+                                focusedControl = Control.Quality
                                 activateControl(Control.Quality)
                             },
                         )
@@ -1758,7 +1888,7 @@ fun PlayerScreen(
                             active = overlayVisible && !seekFocused,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Speed.ordinal
+                                focusedControl = Control.Speed
                                 activateControl(Control.Speed)
                             },
                         )
@@ -1771,7 +1901,7 @@ fun PlayerScreen(
                             active = overlayVisible && !seekFocused,
                             onClick = {
                                 seekFocused = false
-                                controlIndex = Control.Screen.ordinal
+                                focusedControl = Control.Screen
                                 activateControl(Control.Screen)
                             },
                         )
@@ -1820,6 +1950,82 @@ fun PlayerScreen(
                         msg,
                         color = Color.White,
                         fontSize = hm.f(12f),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = nextCountdownSec != null && !loadingNextEpisode && hasNextEpisode,
+            enter = fadeIn(animationSpec = tween(250, easing = FastOutSlowInEasing)),
+            exit = fadeOut(animationSpec = tween(200, easing = FastOutSlowInEasing)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = uiMetrics().d(24.dp), bottom = uiMetrics().d(84.dp)),
+        ) {
+            val sec = nextCountdownSec ?: 0
+            val um = uiMetrics()
+            Column(
+                Modifier
+                    .widthIn(min = um.d(240.dp), max = um.d(320.dp))
+                    .clip(RoundedCornerShape(um.d(14.dp)))
+                    .background(Color(0xF0141414))
+                    .border(um.d(1.dp), Color.White.copy(alpha = 0.16f), RoundedCornerShape(um.d(14.dp)))
+                    .padding(horizontal = um.d(16.dp), vertical = um.d(14.dp)),
+            ) {
+                Text(
+                    "Up next · ${nextEpisodeLabel.orEmpty()}",
+                    color = Color.White,
+                    fontSize = um.f(14f),
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(um.d(3.dp)))
+                Text(
+                    "Playing in ${sec}s",
+                    color = Muted,
+                    fontSize = um.f(11.5f),
+                )
+                Spacer(Modifier.height(um.d(11.dp)))
+                Row(horizontalArrangement = Arrangement.spacedBy(um.d(8.dp))) {
+                    ControlChip(
+                        label = "Play now",
+                        selected = upNextFocusIndex == 0,
+                        onClick = {
+                            upNextFocusIndex = 0
+                            activateControl(Control.Next)
+                        },
+                    )
+                    ControlChip(
+                        label = "Cancel",
+                        selected = upNextFocusIndex == 1,
+                        onClick = {
+                            nextCancelled = true
+                            nextCountdownSec = null
+                            onEndedState.value()
+                        },
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = loadingNextEpisode,
+            enter = fadeIn(animationSpec = tween(200)),
+            exit = fadeOut(animationSpec = tween(200)),
+        ) {
+            val lm = uiMetrics()
+            Box(
+                Modifier.fillMaxSize().background(Color(0xD9000000)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    DigiXProgressLogo(progress = 0.35f)
+                    Spacer(Modifier.height(lm.d(12.dp)))
+                    Text(
+                        "Loading ${nextEpisodeLabel ?: "next episode"}…",
+                        color = Color.White,
+                        fontSize = lm.f(13.5f),
                         fontWeight = FontWeight.SemiBold,
                     )
                 }

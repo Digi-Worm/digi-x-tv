@@ -951,6 +951,7 @@ class MainViewModel : ViewModel() {
         video: Video,
         audioLanguage: String = "Auto",
         onReadyToPlay: ((Stream) -> Unit)? = null,
+        onNotFound: (() -> Unit)? = null,
     ) = viewModelScope.launch {
         val current = _detail.value
         val meta = current.meta ?: return@launch
@@ -981,8 +982,10 @@ class MainViewModel : ViewModel() {
         _detail.value = _detail.value.copy(streams = allStreams, streamsLoading = false)
         val networkKbps = app.networkMonitor.profile.value.effectiveKbps
         val chosen = allStreams.findBestForAudio(audioLanguage, networkKbps) ?: allStreams.firstOrNull()
-        chosen?.let { stream ->
-            onReadyToPlay?.invoke(stream)
+        if (chosen != null) {
+            onReadyToPlay?.invoke(chosen)
+        } else {
+            onNotFound?.invoke()
         }
     }
 
@@ -1158,15 +1161,8 @@ class MainViewModel : ViewModel() {
     }
 }
 
-private fun Video.episodeLabel(): String? {
-    val s = season
-    val e = episode
-    return when {
-        s != null && e != null -> "S${s}E${e}"
-        title != null -> title
-        else -> null
-    }
-}
+private fun Video.episodeLabel(): String? =
+    dev.digi.digix.data.formatEpisodeLabel(this)
 
 /**
  * A cast request that has arrived on this TV and is waiting to be played.

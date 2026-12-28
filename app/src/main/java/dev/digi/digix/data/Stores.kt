@@ -1,6 +1,7 @@
 package dev.digi.digix.data
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -78,6 +79,7 @@ class AddonStore(private val context: Context) {
 class LibraryStore(private val context: Context) {
     private val LIB_KEY = stringPreferencesKey("library")
     private val PROGRESS_KEY = stringPreferencesKey("progress")
+    private val AUTO_PLAY_NEXT_KEY = booleanPreferencesKey("auto_play_next")
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val metaList = ListSerializer(Meta.serializer())
     private val progressMap = MapSerializer(String.serializer(), Long.serializer())
@@ -113,5 +115,13 @@ class LibraryStore(private val context: Context) {
         val current = progress().first().toMutableMap()
         current[id] = positionMs
         context.libraryData.edit { it[PROGRESS_KEY] = json.encodeToString(progressMap, current) }
+    }
+
+    /** Whether series playback shows the Up Next countdown and advances automatically. */
+    fun autoPlayNext(): Flow<Boolean> =
+        context.libraryData.data.map { it[AUTO_PLAY_NEXT_KEY] ?: true }
+
+    suspend fun setAutoPlayNext(enabled: Boolean) {
+        context.libraryData.edit { it[AUTO_PLAY_NEXT_KEY] = enabled }
     }
 }

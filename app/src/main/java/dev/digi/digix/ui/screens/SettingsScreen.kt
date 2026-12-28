@@ -48,6 +48,8 @@ fun SettingsScreen(
     val checker = remember { DigiXApp.instance.updateChecker }
     val updateState by checker.state.collectAsState()
     val available by checker.available.collectAsState()
+    val autoPlayNext by remember { DigiXApp.instance.libraryStore.autoPlayNext() }
+        .collectAsState(initial = true)
 
     fun refresh() {
         scope.launch {
@@ -159,6 +161,19 @@ fun SettingsScreen(
                 } else {
                     scope.launch { checker.checkNow() }
                 }
+            },
+        )
+        ActionLine(
+            title = "Auto-play next episode",
+            value = if (autoPlayNext) {
+                "On · Plays the next episode automatically when one ends (with an 8s countdown)"
+            } else {
+                "Off · Stops at the end of an episode; use Next in the player to advance"
+            },
+            action = if (autoPlayNext) "Turn off" else "Turn on",
+            enabled = true,
+            onClick = {
+                scope.launch { DigiXApp.instance.libraryStore.setAutoPlayNext(!autoPlayNext) }
             },
         )
         SettingLine("UI Theme", "Cinema Dark (4K HDR)")

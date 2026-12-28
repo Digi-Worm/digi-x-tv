@@ -67,6 +67,10 @@ import dev.digi.digix.cast.CastController
 import dev.digi.digix.cast.CastReceiverHub
 import dev.digi.digix.data.CastRequest
 import dev.digi.digix.data.Stream
+import dev.digi.digix.data.Video
+import dev.digi.digix.data.episodeProgressKey
+import dev.digi.digix.data.findNextEpisode
+import dev.digi.digix.data.formatEpisodeLabel
 import dev.digi.digix.ui.cast.CastSheet
 import dev.digi.digix.ui.player.PlayerScreen
 import dev.digi.digix.ui.screens.AddonsScreen
@@ -367,6 +371,9 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     var tab by remember { mutableStateOf(Tab.Home) }
     var inDetail by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf<Stream?>(null) }
+    var playingVideo by remember { mutableStateOf<Video?>(null) }
+    var loadingNextEpisode by remember { mutableStateOf(false) }
+    var lastPlayerAudioLanguage by remember { mutableStateOf<String?>(null) }
     // Audio language chosen on the detail page; episode auto-play uses it too.
     var detailAudioLanguage by remember { mutableStateOf("Auto") }
 
@@ -379,6 +386,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val progressMap by app.libraryStore.progress()
         .collectAsStateWithLifecycle(initialValue = emptyMap())
+    val autoPlayNext by app.libraryStore.autoPlayNext()
+        .collectAsStateWithLifecycle(initialValue = true)
 
     // ── Casting ───────────────────────────────────────────────────────────────
     // A cast is just a remote "play this": it takes over the screen from
@@ -476,6 +485,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         }
         android.util.Log.i("DigiXTV", "incoming cast: ${cast.title}")
         activeCast = cast
+        playingVideo = null
+        loadingNextEpisode = false
         vm.selectStream(cast.stream)
         playing = cast.stream
         vm.consumeIncomingCast()
@@ -485,6 +496,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     LaunchedEffect(castStop) {
         if (castStop > 0 && activeCast != null) {
             activeCast = null
+            playingVideo = null
+            loadingNextEpisode = false
             vm.clearStream()
             playing = null
         }
@@ -493,6 +506,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         when {
             playing != null -> {
                 activeCast = null
+                playingVideo = null
+                loadingNextEpisode = false
                 vm.clearStream()
                 playing = null
             }
@@ -551,23 +566,65 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         // A cast owns its own title, resume point and stream list. Using the
         // old detail meta here made the TV show the previously open film's
         // title, and left its streams as failover candidates for a cast source.
-        val localStart = meta?.let { progressMap[it.id] } ?: 0L
+        val activeEp = if (cast != null) null else playingVideo
+        val activeProgressKey = meta?.let { episodeProgressKey(it.id, activeEp) }
+        val localStart = activeProgressKey?.let { progressMap[it] } ?: 0L
+        val activeEpLabel = formatEpisodeLabel(activeEp) ?: detail.episodeLabel
         val playerTitle = cast?.title
-            ?: listOfNotNull(meta?.name, detail.episodeLabel).joinToString(" · ")
+            ?: listOfNotNull(meta?.name, activeEpLabel).joinToString(" · ")
         val playerStream = cast?.stream ?: stream
         val startMs = cast?.startPositionMs ?: localStart
-        // A fresh key per cast restarts the player even when the same stream is
-        // re-cast with a different resume point.
-        key(cast) {
+        val nextEpisode = if (cast != null) null else findNextEpisode(meta?.videos, activeEp)
+        val nextEpLabel = nextEpisode?.let { formatEpisodeLabel(it) }
+        val initialLang = lastPlayerAudioLanguage
+            ?: detailAudioLanguage.takeUnless { it.equals("Auto", true) }
+        // A fresh key per cast or episode resets player state (position, retries,
+        // failed sources) cleanly when switching from one episode to the next.
+        key(cast, activeEp?.id ?: "movie") {
             PlayerScreen(
                 stream = playerStream,
                 allStreams = if (cast != null) emptyList() else detail.streams,
                 torrentEngine = app.torrentEngine,
                 title = playerTitle,
                 startPositionMs = startMs,
+                nextEpisodeLabel = nextEpLabel,
+                autoPlayNextEnabled = autoPlayNext,
+                loadingNextEpisode = loadingNextEpisode,
+                initialAudioLanguage = initialLang,
+                onAudioLanguageChanged = { lastPlayerAudioLanguage = it },
+                onNextEpisode = if (nextEpisode != null) {
+                    {
+                        if (!loadingNextEpisode) {
+                            loadingNextEpisode = true
+                            val audioPref = lastPlayerAudioLanguage ?: detailAudioLanguage
+                            vm.selectEpisode(
+                                video = nextEpisode,
+                                audioLanguage = audioPref,
+                                onReadyToPlay = { nextStream ->
+                                    playingVideo = nextEpisode
+                                    vm.selectStream(nextStream)
+                                    playing = nextStream
+                                    loadingNextEpisode = false
+                                },
+                                onNotFound = {
+                                    loadingNextEpisode = false
+                                    playingVideo = null
+                                    vm.clearStream()
+                                    vm.publishCastStatus(null, 0L, 0L, false)
+                                    playing = null
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "No sources found for ${nextEpLabel ?: "next episode"}",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                            )
+                        }
+                    }
+                } else null,
                 onProgress = { pos ->
-                    if (cast == null) {
-                        meta?.let { vm.saveProgress(it.id, pos) }
+                    if (cast == null && activeProgressKey != null && !loadingNextEpisode) {
+                        vm.saveProgress(activeProgressKey, pos)
                     }
                     vm.publishCastStatus(
                         title = playerTitle,
@@ -578,6 +635,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                 },
                 onEnded = {
                     activeCast = null
+                    playingVideo = null
+                    loadingNextEpisode = false
                     vm.clearStream()
                     vm.publishCastStatus(null, 0L, 0L, false)
                     playing = null
@@ -608,17 +667,27 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                         state = detail,
                         onPlay = { stream ->
                             activeCast = null
+                            playingVideo = detail.selectedVideo
+                            loadingNextEpisode = false
+                            lastPlayerAudioLanguage = detailAudioLanguage.takeUnless { it.equals("Auto", true) }
                             vm.rememberPlayed(detail.meta)
                             vm.selectStream(stream)
                             playing = stream
                         },
                         onEpisodeSelect = { video ->
                             activeCast = null
+                            loadingNextEpisode = false
+                            lastPlayerAudioLanguage = detailAudioLanguage.takeUnless { it.equals("Auto", true) }
                             vm.rememberPlayed(detail.meta)
-                            vm.selectEpisode(video, detailAudioLanguage) { stream ->
-                                vm.selectStream(stream)
-                                playing = stream
-                            }
+                            vm.selectEpisode(
+                                video = video,
+                                audioLanguage = detailAudioLanguage,
+                                onReadyToPlay = { stream ->
+                                    playingVideo = video
+                                    vm.selectStream(stream)
+                                    playing = stream
+                                },
+                            )
                         },
                         onToggleLibrary = { vm.toggleLibrary(it) },
                         onAudioLanguageChange = { detailAudioLanguage = it },
