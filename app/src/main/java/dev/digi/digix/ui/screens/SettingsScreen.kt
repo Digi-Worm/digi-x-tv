@@ -25,7 +25,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.digi.digix.DigiXApp
+import dev.digi.digix.data.QualityTier
 import dev.digi.digix.data.StorageJanitor
+import dev.digi.digix.data.TvHomeChannels
 import dev.digi.digix.data.UpdateState
 import dev.digi.digix.ui.theme.*
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,18 @@ fun SettingsScreen(
     val available by checker.available.collectAsState()
     val autoPlayNext by remember { DigiXApp.instance.libraryStore.autoPlayNext() }
         .collectAsState(initial = true)
+    val preferredQuality by remember { DigiXApp.instance.libraryStore.preferredQuality() }
+        .collectAsState(initial = QualityTier.AUTO)
+    val preferredAudio by remember { DigiXApp.instance.libraryStore.preferredAudioLanguage() }
+        .collectAsState(initial = "Auto")
+    var syncingHome by remember { mutableStateOf(false) }
+    var homeSyncNote by remember { mutableStateOf<String?>(null) }
+    val audioPresets = remember {
+        listOf(
+            "Auto", "English", "Hindi", "Tamil", "Telugu", "Malayalam",
+            "Kannada", "Punjabi", "Bengali", "Marathi", "Japanese", "Korean", "Spanish",
+        )
+    }
 
     fun refresh() {
         scope.launch {
@@ -174,6 +188,46 @@ fun SettingsScreen(
             enabled = true,
             onClick = {
                 scope.launch { DigiXApp.instance.libraryStore.setAutoPlayNext(!autoPlayNext) }
+            },
+        )
+        ActionLine(
+            title = "Default Video Quality",
+            value = "${preferredQuality.label} · ${preferredQuality.description}",
+            action = "Change",
+            enabled = true,
+            onClick = {
+                val tiers = QualityTier.entries
+                val next = tiers[(tiers.indexOf(preferredQuality) + 1) % tiers.size]
+                scope.launch { DigiXApp.instance.libraryStore.setPreferredQuality(next) }
+            },
+        )
+        ActionLine(
+            title = "Default Audio Language",
+            value = if (preferredAudio == "Auto") {
+                "Auto · Plays each title's best available language"
+            } else {
+                "$preferredAudio · Auto-selects $preferredAudio track or source whenever available"
+            },
+            action = "Change",
+            enabled = true,
+            onClick = {
+                val idx = audioPresets.indexOfFirst { it.equals(preferredAudio, ignoreCase = true) }
+                val next = audioPresets[(idx + 1) % audioPresets.size]
+                scope.launch { DigiXApp.instance.libraryStore.setPreferredAudioLanguage(next) }
+            },
+        )
+        ActionLine(
+            title = "TV Home Screen Channels",
+            value = homeSyncNote ?: "Keep New Movies, Trending & Watch Next updated on your TV home screen",
+            action = if (syncingHome) "Syncing…" else "Refresh now",
+            enabled = !syncingHome,
+            onClick = {
+                syncingHome = true
+                scope.launch {
+                    TvHomeChannels.syncFromAddons(context)
+                    syncingHome = false
+                    homeSyncNote = "Home screen channels refreshed just now"
+                }
             },
         )
         SettingLine("UI Theme", "Cinema Dark (4K HDR)")

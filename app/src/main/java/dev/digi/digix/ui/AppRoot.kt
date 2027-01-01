@@ -374,8 +374,13 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     var playingVideo by remember { mutableStateOf<Video?>(null) }
     var loadingNextEpisode by remember { mutableStateOf(false) }
     var lastPlayerAudioLanguage by remember { mutableStateOf<String?>(null) }
-    // Audio language chosen on the detail page; episode auto-play uses it too.
+    // Audio language & quality tier chosen on the detail page; persisted defaults feed in.
+    val prefQualityTier by app.libraryStore.preferredQuality()
+        .collectAsStateWithLifecycle(initialValue = dev.digi.digix.data.QualityTier.AUTO)
+    val prefAudioLanguage by app.libraryStore.preferredAudioLanguage()
+        .collectAsStateWithLifecycle(initialValue = "Auto")
     var detailAudioLanguage by remember { mutableStateOf("Auto") }
+    var detailQualityTier by remember { mutableStateOf(dev.digi.digix.data.QualityTier.AUTO) }
 
     // Height of the floating chrome; the page is inset by exactly this much so
     // nothing important is ever hidden underneath it. Starts at a close
@@ -388,6 +393,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         .collectAsStateWithLifecycle(initialValue = emptyMap())
     val autoPlayNext by app.libraryStore.autoPlayNext()
         .collectAsStateWithLifecycle(initialValue = true)
+    val deepLinkDetail by app.deepLinkDetail.collectAsStateWithLifecycle()
 
     // ── Casting ───────────────────────────────────────────────────────────────
     // A cast is just a remote "play this": it takes over the screen from
@@ -401,6 +407,19 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
     // the player, but the phone's resume point and title only exist on the
     // request, and the request is consumed as soon as it is acted on.
     var activeCast by remember { mutableStateOf<dev.digi.digix.ui.IncomingCast?>(null) }
+
+    LaunchedEffect(deepLinkDetail) {
+        val dl = deepLinkDetail ?: return@LaunchedEffect
+        app.deepLinkDetail.value = null
+        activeCast = null
+        playingVideo = null
+        loadingNextEpisode = false
+        vm.clearStream()
+        playing = null
+        tab = Tab.Home
+        inDetail = true
+        vm.openDetail(dl.meta, dl.addonUrl)
+    }
 
     // A cast received while the TV app is not on screen must NOT start playback
     // in the background: ExoPlayer would play audio and advance the timer while
@@ -555,8 +574,9 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(detail.meta?.id) {
-        detailAudioLanguage = "Auto"
+    LaunchedEffect(detail.meta?.id, prefQualityTier, prefAudioLanguage) {
+        detailAudioLanguage = prefAudioLanguage
+        detailQualityTier = prefQualityTier
     }
 
     // Player takes full screen
@@ -592,6 +612,8 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                 loadingNextEpisode = loadingNextEpisode,
                 initialAudioLanguage = initialLang,
                 onAudioLanguageChanged = { lastPlayerAudioLanguage = it },
+                initialQualityTier = detailQualityTier,
+                onQualityTierChanged = { detailQualityTier = it },
                 onNextEpisode = if (nextEpisode != null) {
                     {
                         if (!loadingNextEpisode) {
@@ -600,6 +622,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                             vm.selectEpisode(
                                 video = nextEpisode,
                                 audioLanguage = audioPref,
+                                qualityTier = detailQualityTier,
                                 onReadyToPlay = { nextStream ->
                                     playingVideo = nextEpisode
                                     vm.selectStream(nextStream)
@@ -638,6 +661,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                     playingVideo = null
                     loadingNextEpisode = false
                     vm.clearStream()
+                    vm.syncWatchNextNow()
                     vm.publishCastStatus(null, 0L, 0L, false)
                     playing = null
                 },
@@ -646,6 +670,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                     playingVideo = null
                     loadingNextEpisode = false
                     vm.clearStream()
+                    vm.syncWatchNextNow()
                     vm.publishCastStatus(null, 0L, 0L, false)
                     playing = null
                 },
@@ -690,6 +715,7 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                             vm.selectEpisode(
                                 video = video,
                                 audioLanguage = detailAudioLanguage,
+                                qualityTier = detailQualityTier,
                                 onReadyToPlay = { stream ->
                                     playingVideo = video
                                     vm.selectStream(stream)
@@ -699,6 +725,9 @@ fun AppRoot(vm: MainViewModel = viewModel()) {
                         },
                         onToggleLibrary = { vm.toggleLibrary(it) },
                         onAudioLanguageChange = { detailAudioLanguage = it },
+                        initialQualityTier = prefQualityTier,
+                        initialAudioLanguage = prefAudioLanguage,
+                        onQualityTierChange = { detailQualityTier = it },
                         onBack = { inDetail = false },
                         // Only touch devices get a cast affordance: a TV casting
                         // to itself is meaningless.

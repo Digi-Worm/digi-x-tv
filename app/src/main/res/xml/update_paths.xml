@@ -2,4 +2,5 @@
 <paths>
     <external-files-path name="updates" path="Download/" />
     <external-files-path name="updates_root" path="." />
+    <cache-path name="tv_art" path="tv_art/" />
 </paths>

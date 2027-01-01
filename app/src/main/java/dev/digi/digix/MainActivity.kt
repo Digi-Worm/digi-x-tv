@@ -66,10 +66,12 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Accepts digix://detail/<type>/<id> and digix://stream/<infoHash>[/<fileIdx>].
-     * Stream links let a user hand a specific torrent straight to the player.
+     * Detail links open the title straight from Android TV home screen channels
+     * and Watch Next rows; stream links hand a torrent straight to the player.
      */
     private fun handleDeepLink(intent: android.content.Intent?) {
-        val data = intent?.data?.toString() ?: return
+        val uri = intent?.data ?: return
+        val data = uri.toString()
         val path = data.removePrefix("digix://").removePrefix("https://")
             .substringBefore('?')
         val parts = path.split('/').filter { it.isNotBlank() }
@@ -80,6 +82,24 @@ class MainActivity : ComponentActivity() {
                 name = "Deep link",
                 infoHash = hash,
                 fileIdx = idx,
+            )
+        } else if (parts.size >= 3 && parts[0] == "detail") {
+            val type = parts[1]
+            val id = runCatching { java.net.URLDecoder.decode(parts[2], "UTF-8") }.getOrDefault(parts[2])
+            val addonUrl = uri.getQueryParameter("addon").orEmpty()
+            val title = uri.getQueryParameter("title")?.takeIf { it.isNotBlank() } ?: id
+            val poster = uri.getQueryParameter("poster")?.takeIf { it.isNotBlank() }
+            val bg = uri.getQueryParameter("bg")?.takeIf { it.isNotBlank() }
+            DigiXApp.instance.deepLinkDetail.value = DigiXApp.DeepLinkDetail(
+                meta = dev.digi.digix.data.Meta(
+                    id = id,
+                    name = title,
+                    poster = poster,
+                    background = bg,
+                    sourceAddon = addonUrl.takeIf { it.isNotBlank() },
+                    sourceType = type,
+                ),
+                addonUrl = addonUrl,
             )
         }
     }

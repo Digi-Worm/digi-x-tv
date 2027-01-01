@@ -26,11 +26,12 @@ android {
         applicationId = "dev.digi.digix"
         minSdk = 24
         targetSdk = 34
-        // Build 36: Eliminate false HTTP 503 torrent switching loop, smarter
-        // cold-start/undecodable watchdogs, single-source prewarm on slower
-        // connections, plus visible Back buttons on Detail, Player, and CastSheet.
-        versionCode = 36
-        versionName = "2.4.4"
+        // Build 39 (v2.5.1): Strict mutual Quality <-> Audio filtering (only
+        // shows available combinations), GPU-accelerated focus animations,
+        // distinct D-pad focus vs selected states, stable LazyRow keys,
+        // hold-to-scrub accelerated seeking, and clickable OptionsPanel rows.
+        versionCode = 39
+        versionName = "2.5.1"
 
         ndk {
             // TCL / budget Android TVs are 32-bit armv7, so the v7a libtorrent

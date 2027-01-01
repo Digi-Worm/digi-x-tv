@@ -7,13 +7,17 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import dev.digi.digix.cast.CastReceiverHub
 import dev.digi.digix.data.AddonClient
 import dev.digi.digix.data.AddonStore
 import dev.digi.digix.data.LibraryStore
+import dev.digi.digix.data.Meta
 import dev.digi.digix.data.NetworkMonitor
 import dev.digi.digix.data.StorageJanitor
 import dev.digi.digix.data.TorrentEngine
+import dev.digi.digix.data.TvChannelSyncJob
 import dev.digi.digix.data.UpdateChecker
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,6 +48,11 @@ class DigiXApp : Application(), ImageLoaderFactory {
 
     /** Stream requested from outside (digix:// or a launch intent). */
     var deepLinkStream: dev.digi.digix.data.Stream? = null
+
+    /** Movie or series requested from an Android TV home screen card (digix://detail/...). */
+    val deepLinkDetail = MutableStateFlow<DeepLinkDetail?>(null)
+
+    data class DeepLinkDetail(val meta: Meta, val addonUrl: String)
 
     override fun onCreate() {
         super.onCreate()
@@ -89,6 +98,12 @@ class DigiXApp : Application(), ImageLoaderFactory {
         // of pure latency that used to sit between the tap and the first frame.
         appScope.launch {
             runCatching { torrentEngine.start() }
+        }
+
+        // Keep Android TV home screen channels ("New Movies", "Trending", "New Series")
+        // and Watch Next refreshed in the background every few hours.
+        if (CastReceiverHub.isTelevision(this)) {
+            TvChannelSyncJob.schedule(this)
         }
     }
 

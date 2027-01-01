@@ -77,17 +77,17 @@ fun PosterCard(
     val m = uiMetrics()
     val scale = animateFloatAsState(
         targetValue = if (focused) 1.06f else 1f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
         label = "posterScale",
     )
     val elevation = animateFloatAsState(
-        targetValue = if (focused) 26f else 0f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        targetValue = if (focused) 24f else 0f,
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
         label = "posterElevation",
     )
-    val ringAlpha by animateFloatAsState(
-        targetValue = if (focused) 0.85f else 0f,
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+    val ringAlpha = animateFloatAsState(
+        targetValue = if (focused) 0.92f else 0f,
+        animationSpec = tween(130, easing = FastOutSlowInEasing),
         label = "posterRing",
     )
 
@@ -96,8 +96,11 @@ fun PosterCard(
             .width(m.d(TvDimens.posterWidth))
             .height(m.d(TvDimens.posterHeight))
             .zIndex(if (focused) 10f else 1f)
-            .focusScaleLayer(scale)
-            .graphicsLayer { shadowElevation = elevation.value }
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+                shadowElevation = elevation.value
+            }
             .clip(RoundedCornerShape(m.d(TvDimens.corner)))
             .background(SurfaceHigh)
             .onFocusChanged {
@@ -125,14 +128,13 @@ fun PosterCard(
             )
         }
 
-        // Soft white focus ring — drawn inside so the shape stays perfect.
-        if (ringAlpha > 0.01f) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .border(2.dp, Color.White.copy(alpha = ringAlpha), RoundedCornerShape(m.d(TvDimens.corner)))
-            )
-        }
+        // Soft white focus ring — alpha read inside graphicsLayer for zero recomposition.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = ringAlpha.value }
+                .border(2.dp, Color.White, RoundedCornerShape(m.d(TvDimens.corner)))
+        )
 
         // Caption rides permanently on touch devices, where there is no focus
         // state to reveal it, and on focus for D-pad navigation.
@@ -194,25 +196,28 @@ fun Top10PosterCard(
     val m = uiMetrics()
     val scale = animateFloatAsState(
         targetValue = if (focused) 1.06f else 1f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
         label = "top10Scale",
     )
     val elevation = animateFloatAsState(
-        targetValue = if (focused) 26f else 0f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        targetValue = if (focused) 24f else 0f,
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
         label = "top10Elevation",
     )
-    val numAlpha by animateFloatAsState(
+    val numAlpha = animateFloatAsState(
         targetValue = if (focused) 0.9f else 0.35f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
         label = "top10Num",
     )
 
     Row(
         modifier = modifier
             .zIndex(if (focused) 10f else 1f)
-            .focusScaleLayer(scale)
-            .graphicsLayer { shadowElevation = elevation.value }
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+                shadowElevation = elevation.value
+            }
             .onFocusChanged {
                 focused = it.isFocused
                 if (it.isFocused) onFocus()
@@ -224,9 +229,10 @@ fun Top10PosterCard(
             text = "$rank",
             fontSize = m.f(72f),
             fontWeight = FontWeight.Black,
-            color = Color.White.copy(alpha = numAlpha * 0.22f),
+            color = Color.White,
             modifier = Modifier
                 .offset(x = m.d(8.dp), y = m.d(4.dp))
+                .graphicsLayer { alpha = numAlpha.value * 0.22f }
                 .zIndex(2f),
         )
 

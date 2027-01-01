@@ -129,7 +129,7 @@ fun HomeScreen(
             if (state.continueWatching.isNotEmpty()) {
                 item(key = "continue") {
                     AppleShelf(title = "Continue Watching") {
-                        items(state.continueWatching) { meta ->
+                        items(state.continueWatching, key = { "cw-${it.id}" }) { meta ->
                             WideCard(
                                 title = meta.name,
                                 subtitle = meta.releaseInfo?.title,
@@ -144,11 +144,14 @@ fun HomeScreen(
 
             state.rows.forEachIndexed { index, row ->
                 if (row.items.isNotEmpty()) {
-                    item(key = "row-${row.id}-$index") {
+                    item(key = "row-${row.slot.ifBlank { row.id }}-$index") {
                         val isTop = index == 0
                         AppleShelf(title = if (isTop) "Top 10 Today" else row.title) {
                             if (isTop) {
-                                itemsIndexed(row.items.take(10)) { rank, meta ->
+                                itemsIndexed(
+                                    items = row.items.take(10),
+                                    key = { rank, meta -> "top-$rank-${meta.id}" },
+                                ) { rank, meta ->
                                     Top10PosterCard(
                                         rank = rank + 1,
                                         meta = meta.copy(addonId = row.addonUrl),
@@ -157,7 +160,10 @@ fun HomeScreen(
                                     )
                                 }
                             } else {
-                                items(row.items) { meta ->
+                                itemsIndexed(
+                                    items = row.items,
+                                    key = { idx, meta -> "${row.slot.ifBlank { row.id }}-$idx-${meta.id}" },
+                                ) { _, meta ->
                                     PosterCard(
                                         meta = meta.copy(addonId = row.addonUrl),
                                         onClick = { onMetaClick(meta.copy(addonId = row.addonUrl), row.addonUrl) },
@@ -392,26 +398,34 @@ private fun ApplePillButton(
     focusRequester: FocusRequester? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val focusScale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1f,
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+    val focusScale = animateFloatAsState(
+        targetValue = if (focused) 1.07f else 1f,
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
         label = "pillScale",
     )
     val fg = if (filled) Color.Black else Color.White
     Box(
         Modifier
             .graphicsLayer {
-                scaleX = focusScale
-                scaleY = focusScale
+                scaleX = focusScale.value
+                scaleY = focusScale.value
             }
             .clip(RoundedCornerShape(50))
             .background(
-                if (filled) Color.White
-                else Color.White.copy(alpha = if (focused) 0.26f else 0.16f)
+                when {
+                    filled && focused -> Color.White
+                    filled -> Color.White.copy(alpha = 0.86f)
+                    focused -> Color.White.copy(alpha = 0.28f)
+                    else -> Color.White.copy(alpha = 0.14f)
+                }
             )
             .border(
-                width = 1.dp,
-                color = if (focused && !filled) Color.White.copy(alpha = 0.7f) else Color.Transparent,
+                width = if (focused) 2.dp else 1.dp,
+                color = when {
+                    focused && filled -> Color(0xFFCCCCCC)
+                    focused -> Color.White.copy(alpha = 0.9f)
+                    else -> Color.Transparent
+                },
                 shape = RoundedCornerShape(50),
             )
             .onFocusChanged { focused = it.isFocused }

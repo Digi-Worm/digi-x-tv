@@ -590,6 +590,35 @@ class MainViewModel : ViewModel() {
                 error = if (!hasContent && state.rows.isEmpty()) EMPTY_HOME_MESSAGE else null,
             )
         }
+        syncTvHomeChannels()
+    }
+
+    /** Push loaded catalog shelves and Watch Next entries to the Android TV home screen. */
+    private fun syncTvHomeChannels() {
+        val snapshot = _home.value
+        val newMovies = snapshot.rows.firstOrNull { it.slot == "new-releases" }?.items.orEmpty()
+        val trending = snapshot.rows.firstOrNull { it.slot == "trending" }?.items.orEmpty()
+        val newSeries = snapshot.rows.firstOrNull { it.slot == "new-series" }?.items.orEmpty()
+        viewModelScope.launch {
+            if (newMovies.isNotEmpty() || trending.isNotEmpty() || newSeries.isNotEmpty()) {
+                TvHomeChannels.publishChannels(
+                    context = app,
+                    newMovies = newMovies,
+                    trending = trending,
+                    newSeries = newSeries,
+                )
+            }
+            val lib = libraryStore.library().firstOrNull().orEmpty()
+            val progress = libraryStore.progress().firstOrNull().orEmpty()
+            TvHomeChannels.publishWatchNext(app, lib, progress, force = true)
+        }
+    }
+
+    /** Immediately mirror Continue Watching / Resume progress onto the Android TV home screen. */
+    fun syncWatchNextNow() = viewModelScope.launch {
+        val lib = libraryStore.library().firstOrNull().orEmpty()
+        val progress = libraryStore.progress().firstOrNull().orEmpty()
+        TvHomeChannels.publishWatchNext(app, lib, progress, force = true)
     }
 
     /**
@@ -950,6 +979,7 @@ class MainViewModel : ViewModel() {
     fun selectEpisode(
         video: Video,
         audioLanguage: String = "Auto",
+        qualityTier: QualityTier = QualityTier.AUTO,
         onReadyToPlay: ((Stream) -> Unit)? = null,
         onNotFound: (() -> Unit)? = null,
     ) = viewModelScope.launch {
@@ -981,7 +1011,12 @@ class MainViewModel : ViewModel() {
         val allStreams = fetchStreams(type, streamId)
         _detail.value = _detail.value.copy(streams = allStreams, streamsLoading = false)
         val networkKbps = app.networkMonitor.profile.value.effectiveKbps
-        val chosen = allStreams.findBestForAudio(audioLanguage, networkKbps) ?: allStreams.firstOrNull()
+        val chosen = PlaybackSelector.selectBest(
+            allStreams = allStreams,
+            tier = qualityTier,
+            audioLanguage = audioLanguage,
+            networkKbps = networkKbps,
+        ).stream ?: allStreams.firstOrNull()
         if (chosen != null) {
             onReadyToPlay?.invoke(chosen)
         } else {
@@ -1054,9 +1089,10 @@ class MainViewModel : ViewModel() {
         val m = meta ?: return
         viewModelScope.launch {
             runCatching { libraryStore.addToLibrary(m) }
-            libraryStore.library().firstOrNull()?.let { lib ->
-                _home.value = _home.value.copy(continueWatching = lib)
-            }
+            val lib = libraryStore.library().firstOrNull().orEmpty()
+            _home.value = _home.value.copy(continueWatching = lib)
+            val progress = libraryStore.progress().firstOrNull().orEmpty()
+            TvHomeChannels.publishWatchNext(app, lib, progress, force = true)
         }
     }
 
@@ -1082,6 +1118,9 @@ class MainViewModel : ViewModel() {
 
     fun saveProgress(id: String, ms: Long) = viewModelScope.launch {
         libraryStore.saveProgress(id, ms)
+        val lib = libraryStore.library().firstOrNull().orEmpty()
+        val progress = libraryStore.progress().firstOrNull().orEmpty()
+        TvHomeChannels.publishWatchNext(app, lib, progress, force = false)
     }
 
     fun search(query: String) = viewModelScope.launch {

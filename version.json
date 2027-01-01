@@ -1,8 +1,8 @@
 {
-  "versionName": "2.4.4",
-  "versionCode": 36,
-  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.4.4-b36/DigiX-TV-v2.4.4-b36.apk",
-  "sha256": "b77dff98b68718761b2b9eb5dad5ca8082fe641ae98be3d1950bdae79bcd36dd",
-  "sizeBytes": 39261826,
-  "notes": "Smooth instant playback & Back buttons: fixed false HTTP 503 torrent switching loop, gated undecodable watchdog on head piece, tuned cold-start watchdog and single-source prewarm on slower lines, parked handles instead of removing them, and added Back/Close buttons to Detail, Player (incl. loading & error overlays), and CastSheet. Installs in place."
+  "versionName": "2.5.1",
+  "versionCode": 39,
+  "apkUrl": "https://github.com/Digi-Worm/digi-x-tv/releases/download/v2.5.1-b39/DigiX-TV-v2.5.1-b39.apk",
+  "sha256": "b34b778fdb3fa96ba90b9be6b10247ea263d4ad4b7d59249c2c10fe92e5b9126",
+  "sizeBytes": 39303098,
+  "notes": "Netflix-style strict Quality & Audio selector (only shows available combinations, persists defaults in Settings), Android TV / Google TV / Projectivy home screen channels (New Movies, Trending Movies, New Series, Watch Next with local artwork cache & 3h sync + digix://detail/ deep links), GPU-smooth D-pad focus animations, distinct focus vs selected states, stable list keys, hold-to-scrub seeking (10s->60s), and clickable OptionsPanel rows. Installs in place."
 }

@@ -71,7 +71,7 @@ fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(m.d(16.dp)),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(items) { meta ->
+                items(items, key = { it.id }) { meta ->
                     PosterCard(meta = meta, onClick = { onMetaClick(meta) })
                 }
             }

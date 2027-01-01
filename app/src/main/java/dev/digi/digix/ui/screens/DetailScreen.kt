@@ -41,10 +41,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import androidx.compose.ui.draw.scale
-import dev.digi.digix.data.availableAudioLanguages
-import dev.digi.digix.data.findBestForAudio
+import dev.digi.digix.data.PlaybackSelector
+import dev.digi.digix.data.QualityTier
 import dev.digi.digix.data.rankForPlayback
 import dev.digi.digix.data.Stream
 import dev.digi.digix.ui.DetailState
@@ -70,6 +71,12 @@ fun DetailScreen(
     onToggleLibrary: (dev.digi.digix.data.Meta) -> Unit = {},
     /** Keeps the shell's episode auto-play in sync with the chosen audio language. */
     onAudioLanguageChange: (String) -> Unit = {},
+    /** Default video quality preference (Netflix-style tier). */
+    initialQualityTier: QualityTier = QualityTier.AUTO,
+    /** Default audio language preference ("Auto" or canonical language name). */
+    initialAudioLanguage: String = "Auto",
+    /** Keeps the shell and player in sync with the chosen quality tier. */
+    onQualityTierChange: (QualityTier) -> Unit = {},
     /** Present only on touch devices: hands the title to a TV instead of playing here. */
     onCastRequest: ((dev.digi.digix.data.CastRequest) -> Unit)? = null,
     onBack: (() -> Unit)? = null,
@@ -90,17 +97,19 @@ fun DetailScreen(
             focusRequestedFor = meta.id
             withFrameNanos { }
             withFrameNanos { }
-            kotlinx.coroutines.delay(380)
-            runCatching { playFocus.requestFocus() }
-            withFrameNanos { }
-            runCatching { listState.scrollToItem(0) }
-            withFrameNanos { }
-            runCatching { listState.scrollToItem(0) }
+            kotlinx.coroutines.delay(220)
+            // Do not yank focus back to the top if the viewer already began scrolling.
+            if (listState.firstVisibleItemIndex == 0 && !listState.isScrollInProgress) {
+                runCatching { playFocus.requestFocus() }
+                withFrameNanos { }
+                runCatching { listState.scrollToItem(0) }
+            }
         }
     }
 
     var autoPlayPending by remember { mutableStateOf(false) }
-    var selectedAudioLanguage by remember(meta.id) { mutableStateOf("Auto") }
+    var selectedAudioLanguage by remember(meta.id, initialAudioLanguage) { mutableStateOf(initialAudioLanguage) }
+    var selectedQualityTier by remember(meta.id, initialQualityTier) { mutableStateOf(initialQualityTier) }
 
     val app = DigiXApp.instance
     val context = LocalContext.current
@@ -116,11 +125,30 @@ fun DetailScreen(
         app.networkMonitor.refreshIfStale()
     }
 
-    val availableAudios = remember(state.streams) { state.streams.availableAudioLanguages() }
-    val effectiveStream = remember(state.streams, selectedAudioLanguage, networkKbps) {
-        state.streams.findBestForAudio(selectedAudioLanguage, networkKbps)
-            ?: state.streams.firstOrNull()
+    val qualityOptions = remember(state.streams, selectedAudioLanguage, networkKbps) {
+        PlaybackSelector.buildQualityOptions(state.streams, selectedAudioLanguage, networkKbps, strictFilter = true)
     }
+    val audioOptions = remember(state.streams, selectedQualityTier, networkKbps) {
+        PlaybackSelector.buildAudioOptions(state.streams, selectedQualityTier, networkKbps, strictFilter = true)
+    }
+    // Keep selections strictly valid once streams finish loading or change.
+    LaunchedEffect(state.streamsLoading, qualityOptions, audioOptions) {
+        if (state.streamsLoading) return@LaunchedEffect
+        if (selectedQualityTier != QualityTier.AUTO && qualityOptions.none { it.tier == selectedQualityTier }) {
+            selectedQualityTier = QualityTier.AUTO
+            onQualityTierChange(QualityTier.AUTO)
+        }
+        if (!selectedAudioLanguage.equals("Auto", true) &&
+            audioOptions.none { it.language.equals(selectedAudioLanguage, true) }
+        ) {
+            selectedAudioLanguage = "Auto"
+            onAudioLanguageChange("Auto")
+        }
+    }
+    val selection = remember(state.streams, selectedQualityTier, selectedAudioLanguage, networkKbps) {
+        PlaybackSelector.selectBest(state.streams, selectedQualityTier, selectedAudioLanguage, networkKbps)
+    }
+    val effectiveStream = selection.stream
 
     // Warm every plausible first choice in parallel so pressing Play only has to
     // wait for the swarm, not for magnets to be queued one after another.
@@ -217,8 +245,65 @@ fun DetailScreen(
             }
         }
 
-        // Available Audio Languages Selector
-        if (!state.streamsLoading && availableAudios.isNotEmpty()) {
+        // Netflix-style Video Quality Selector (cross-filtered with chosen audio)
+        if (!state.streamsLoading && qualityOptions.size > 1) {
+            item(key = "quality-selector-${meta.id}") {
+                val m = uiMetrics()
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = m.d(TvDimens.contentStart),
+                            end = m.d(TvDimens.contentStart),
+                            top = m.d(8.dp),
+                            bottom = m.d(2.dp),
+                        )
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(m.d(8.dp)),
+                        verticalArrangement = Arrangement.spacedBy(m.d(2.dp)),
+                    ) {
+                        Text(
+                            "VIDEO QUALITY",
+                            color = MutedDim,
+                            fontSize = m.f(10.5f),
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = m.f(1f),
+                        )
+                        val audioScope = if (selectedAudioLanguage.equals("Auto", true)) "all audio" else selectedAudioLanguage
+                        Text(
+                            "(Only qualities available for $audioScope)",
+                            color = Muted,
+                            fontSize = m.f(10.5f),
+                        )
+                    }
+                    Spacer(Modifier.height(m.d(8.dp)))
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(m.d(8.dp)),
+                        contentPadding = PaddingValues(vertical = m.d(4.dp)),
+                    ) {
+                        items(qualityOptions, key = { "quality-${it.tier.id}" }) { opt ->
+                            val chipLabel = if (opt.tier == QualityTier.AUTO) {
+                                opt.note?.let { "Auto ($it)" } ?: "Auto"
+                            } else {
+                                opt.tier.label
+                            }
+                            AudioFilterChip(
+                                label = chipLabel,
+                                isSelected = selectedQualityTier == opt.tier,
+                                onClick = {
+                                    selectedQualityTier = opt.tier
+                                    onQualityTierChange(opt.tier)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-filtered Available Audio Languages Selector
+        if (!state.streamsLoading && audioOptions.isNotEmpty()) {
             item(key = "audio-selector-${meta.id}") {
                 val m = uiMetrics()
                 Column(
@@ -245,8 +330,9 @@ fun DetailScreen(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = m.f(1f),
                         )
+                        val tierSuffix = if (selectedQualityTier == QualityTier.AUTO) "Auto" else selectedQualityTier.shortLabel
                         Text(
-                            "(${availableAudios.size} options · Auto-picks best quality)",
+                            "(${audioOptions.size} verified · Showing availability for $tierSuffix)",
                             color = Muted,
                             fontSize = m.f(10.5f),
                         )
@@ -258,7 +344,7 @@ fun DetailScreen(
                     ) {
                         item(key = "audio-auto") {
                             AudioFilterChip(
-                                label = "Auto (Best Quality)",
+                                label = "Auto",
                                 isSelected = selectedAudioLanguage == "Auto",
                                 onClick = {
                                     selectedAudioLanguage = "Auto"
@@ -266,15 +352,18 @@ fun DetailScreen(
                                 },
                             )
                         }
-                        items(availableAudios, key = { "audio-$it" }) { lang ->
-                            val bestForLang = state.streams.findBestForAudio(lang, networkKbps)
-                            val q = bestForLang?.qualityLabel?.takeIf { it.isNotBlank() } ?: "HD"
+                        items(audioOptions, key = { "audio-${it.language}" }) { opt ->
+                            val chipLabel = if (selectedQualityTier == QualityTier.AUTO) {
+                                "${opt.language} (${opt.qualityLabel})"
+                            } else {
+                                opt.language
+                            }
                             AudioFilterChip(
-                                label = "$lang ($q)",
-                                isSelected = selectedAudioLanguage == lang,
+                                label = chipLabel,
+                                isSelected = selectedAudioLanguage.equals(opt.language, ignoreCase = true),
                                 onClick = {
-                                    selectedAudioLanguage = lang
-                                    onAudioLanguageChange(lang)
+                                    selectedAudioLanguage = opt.language
+                                    onAudioLanguageChange(opt.language)
                                 },
                             )
                         }
@@ -283,7 +372,7 @@ fun DetailScreen(
             }
         }
 
-        // Clean stream status badge (no technical torrent lists)
+        // Clean stream status badge (truthful about exact quality + audio match)
         item(key = "stream-status-${meta.id}") {
             val m = uiMetrics()
             FlowRow(
@@ -313,25 +402,36 @@ fun DetailScreen(
                         )
                     }
                 } else if (effectiveStream != null) {
-                    val isCustom = selectedAudioLanguage != "Auto"
-                    val badgeText = if (isCustom) "BEST ${selectedAudioLanguage.uppercase()} SOURCE AUTO-SELECTED"
-                        else "BEST SOURCE AUTO-SELECTED"
+                    val isCustomAudio = !selectedAudioLanguage.equals("Auto", true)
+                    val missAudio = isCustomAudio && !selection.exactAudioMatch
+                    val missTier = selectedQualityTier != QualityTier.AUTO && !selection.exactTierMatch
+                    val badgeColor = if (missAudio || missTier) BrandAccent else BrandSuccess
+                    val badgeText = when {
+                        missAudio -> "${selectedAudioLanguage.uppercase()} NOT AVAILABLE · FALLBACK SELECTED"
+                        missTier -> "SWITCHED TO ${QualityTier.fromResolution(effectiveStream.resolution).shortLabel.uppercase()} FOR ${selectedAudioLanguage.uppercase()}"
+                        isCustomAudio -> "${QualityTier.fromResolution(effectiveStream.resolution).shortLabel.uppercase()} · ${selectedAudioLanguage.uppercase()} READY"
+                        else -> "BEST SOURCE AUTO-SELECTED"
+                    }
                     Box(
                         modifier = Modifier
-                            .background(BrandSuccess.copy(alpha = 0.15f), RoundedCornerShape(m.d(4.dp)))
+                            .background(badgeColor.copy(alpha = 0.15f), RoundedCornerShape(m.d(4.dp)))
                             .padding(horizontal = m.d(8.dp), vertical = m.d(4.dp)),
                     ) {
                         Text(
                             badgeText,
-                            color = BrandSuccess,
+                            color = badgeColor,
                             fontSize = m.f(10.5f),
                             fontWeight = FontWeight.Bold,
                         )
                     }
                     val qualityBadge = effectiveStream.qualityLabel.ifEmpty { "HD" }
+                    val audioBadge = effectiveStream.audioLabel?.let { " · $it" } ?: ""
+                    val chanBadge = effectiveStream.channelLabel?.let { " $it" } ?: ""
                     val sizeText = effectiveStream.sizeLabel?.let { " · $it" } ?: ""
+                    val seedText = if (effectiveStream.isHttpStream || effectiveStream.isCached) "Instant"
+                    else "${effectiveStream.seeders} seeds"
                     Text(
-                        "$qualityBadge$sizeText · ${effectiveStream.seeders} seeds (Ready for instant play)",
+                        "$qualityBadge$audioBadge$chanBadge$sizeText · $seedText",
                         color = MutedDim,
                         fontSize = m.f(12f),
                     )
@@ -356,39 +456,51 @@ private fun AudioFilterChip(
     var isFocused by remember { mutableStateOf(false) }
     val m = uiMetrics()
 
-    val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.10f else 1f,
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+    // Read scale inside graphicsLayer so focus animation runs strictly on GPU
+    // with zero relayout/recomposition on TV hardware.
+    val scale = animateFloatAsState(
+        targetValue = if (isFocused) 1.07f else 1f,
+        animationSpec = tween(130, easing = FastOutSlowInEasing),
         label = "chipScale",
     )
-    val bg = when {
-        isFocused -> Brush.horizontalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFEEEEEE)))
-        isSelected -> Brush.horizontalGradient(listOf(Color(0xFFDCDCDC), Color(0xFFC4C4C4)))
-        else -> Brush.horizontalGradient(listOf(Color(0x33FFFFFF), Color(0x1AFFFFFF)))
+    // Clearly distinct states from 10 feet away:
+    //  - Focused (D-pad cursor): solid pure white pill, black bold text
+    //  - Selected (active, unfocused): translucent glass pill + crisp white border + dot
+    //  - Unselected: quiet dark glass pill
+    val bgColor = when {
+        isFocused -> Color.White
+        isSelected -> Color.White.copy(alpha = 0.22f)
+        else -> Color.White.copy(alpha = 0.10f)
     }
-    val textColor = when {
-        isFocused -> Color.Black
-        isSelected -> Color.Black
-        else -> Color.White
+    val borderColor = when {
+        isFocused -> Color.White
+        isSelected -> Color.White.copy(alpha = 0.85f)
+        else -> Color.White.copy(alpha = 0.14f)
     }
+    val textColor = if (isFocused) Color.Black else Color.White
 
     Box(
         modifier = Modifier
-            .scale(scale)
+            .zIndex(if (isFocused) 8f else 1f)
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+            }
             .clip(RoundedCornerShape(m.d(20.dp)))
-            .background(bg)
-            .clickable(onClick = onClick)
+            .background(bgColor)
+            .border(m.d(if (isSelected || isFocused) 1.5.dp else 1.dp), borderColor, RoundedCornerShape(m.d(20.dp)))
             .onFocusChanged { isFocused = it.hasFocus }
+            .clickable(onClick = onClick)
             .padding(horizontal = m.d(15.dp), vertical = m.d(7.dp)),
         contentAlignment = Alignment.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (isSelected && !isFocused) {
+            if (isSelected) {
                 Box(
                     modifier = Modifier
                         .size(m.d(6.dp))
                         .clip(CircleShape)
-                        .background(Color.White)
+                        .background(if (isFocused) Color.Black else Color.White)
                 )
                 Spacer(Modifier.width(m.d(6.dp)))
             }

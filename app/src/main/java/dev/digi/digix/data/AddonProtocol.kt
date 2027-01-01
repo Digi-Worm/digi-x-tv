@@ -521,6 +521,17 @@ data class Stream(
     val isCached: Boolean
         get() = haystack.contains("⚡") || haystack.contains("cached") || haystack.contains("instant")
 
+    /** Direct HTTP/Debrid URL (starts without torrent peer discovery). */
+    val isHttpStream: Boolean
+        get() = !url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)
+
+    /**
+     * Healthy enough to advertise honestly in Quality / Audio pickers.
+     * Uncached torrents with 0–1 seeders almost always stall or fail.
+     */
+    val isHealthy: Boolean
+        get() = isHttpStream || isCached || seeders >= 2
+
     /**
      * True when the release advertises a 10-bit encode ("10Bit", "Hi10P", "Main10").
      *
@@ -570,7 +581,7 @@ data class Stream(
             val detected = mutableListOf<String>()
 
             if (LANG_HINDI.containsMatchIn(t)) detected += "Hindi"
-            if (LANG_ENGLISH.containsMatchIn(t)) detected += "English"
+            if (LANG_ENGLISH.containsMatchIn(t) || t.contains("🇬🇧") || t.contains("🇺🇸")) detected += "English"
             if (LANG_TAMIL.containsMatchIn(t)) detected += "Tamil"
             if (LANG_TELUGU.containsMatchIn(t)) detected += "Telugu"
             if (LANG_MALAYALAM.containsMatchIn(t)) detected += "Malayalam"
@@ -580,14 +591,22 @@ data class Stream(
             if (LANG_PUNJABI.containsMatchIn(t)) detected += "Punjabi"
             if (LANG_GUJARATI.containsMatchIn(t)) detected += "Gujarati"
             if (LANG_URDU.containsMatchIn(t)) detected += "Urdu"
-            if (LANG_JAPANESE.containsMatchIn(t)) detected += "Japanese"
-            if (LANG_KOREAN.containsMatchIn(t)) detected += "Korean"
-            if (LANG_SPANISH.containsMatchIn(t)) detected += "Spanish"
-            if (LANG_FRENCH.containsMatchIn(t)) detected += "French"
-            if (LANG_GERMAN.containsMatchIn(t)) detected += "German"
-            if (LANG_ITALIAN.containsMatchIn(t)) detected += "Italian"
-            if (LANG_PORTUGUESE.containsMatchIn(t)) detected += "Portuguese"
-            if (LANG_RUSSIAN.containsMatchIn(t)) detected += "Russian"
+            if (LANG_JAPANESE.containsMatchIn(t) || t.contains("🇯🇵")) detected += "Japanese"
+            if (LANG_KOREAN.containsMatchIn(t) || t.contains("🇰🇷")) detected += "Korean"
+            if (LANG_SPANISH.containsMatchIn(t) || t.contains("🇪🇸") || t.contains("🇲🇽")) detected += "Spanish"
+            if (LANG_FRENCH.containsMatchIn(t) || t.contains("🇫🇷")) detected += "French"
+            if (LANG_GERMAN.containsMatchIn(t) || t.contains("🇩🇪")) detected += "German"
+            if (LANG_ITALIAN.containsMatchIn(t) || t.contains("🇮🇹")) detected += "Italian"
+            if (LANG_PORTUGUESE.containsMatchIn(t) || t.contains("🇵🇹") || t.contains("🇧🇷")) detected += "Portuguese"
+            if (LANG_RUSSIAN.containsMatchIn(t) || t.contains("🇷🇺")) detected += "Russian"
+            if (LANG_TURKISH.containsMatchIn(t) || t.contains("🇹🇷")) detected += "Turkish"
+            if (LANG_ARABIC.containsMatchIn(t) || t.contains("🇸🇦")) detected += "Arabic"
+            if (LANG_CHINESE.containsMatchIn(t) || t.contains("🇨🇳") || t.contains("🇹🇼") || t.contains("🇭🇰")) detected += "Chinese"
+            if (LANG_POLISH.containsMatchIn(t) || t.contains("🇵🇱")) detected += "Polish"
+            if (LANG_DUTCH.containsMatchIn(t) || t.contains("🇳🇱")) detected += "Dutch"
+            if (LANG_THAI.containsMatchIn(t) || t.contains("🇹🇭")) detected += "Thai"
+            if (LANG_INDONESIAN.containsMatchIn(t) || t.contains("🇮🇩")) detected += "Indonesian"
+            if (LANG_VIETNAMESE.containsMatchIn(t) || t.contains("🇻🇳")) detected += "Vietnamese"
 
             // Pseudo-languages are only added when the release actually says
             // "dual audio"/"multi audio". The old `t.contains("multi")` check
@@ -607,7 +626,12 @@ data class Stream(
             return detected.distinct()
         }
 
-    fun hasAudio(lang: String): Boolean {
+    /**
+     * Strict language match: only returns true when the stream *explicitly*
+     * advertises [lang] in its metadata/title. Never assumes an untagged
+     * foreign release is English.
+     */
+    fun hasExplicitAudio(lang: String): Boolean {
         if (lang.isBlank() || lang.equals("All", ignoreCase = true) || lang.equals("Auto", ignoreCase = true)) return true
         val detected = audioLanguages
         if (lang.equals("Dual Audio", ignoreCase = true)) {
@@ -619,10 +643,13 @@ data class Stream(
                 detected.count { it != "Multi Audio" && it != "Dual Audio" } >= 3
         }
         val target = LanguageNames.canonical(lang) ?: lang.trim()
-        if (detected.any { it.equals(target, ignoreCase = true) || LanguageNames.canonical(it)?.equals(target, true) == true }) {
-            return true
-        }
-        if (target.equals("English", ignoreCase = true) && detected.isEmpty()) return true
+        return detected.any { it.equals(target, ignoreCase = true) || LanguageNames.canonical(it)?.equals(target, true) == true }
+    }
+
+    fun hasAudio(lang: String): Boolean {
+        if (hasExplicitAudio(lang)) return true
+        val target = LanguageNames.canonical(lang) ?: lang.trim()
+        if (target.equals("English", ignoreCase = true) && audioLanguages.isEmpty()) return true
         return false
     }
 
@@ -646,8 +673,8 @@ data class Stream(
         private val LANG_MALAYALAM = Regex("""\b(malayalam|mal)\b""")
         private val LANG_KANNADA = Regex("""\b(kannada|kan)\b""")
         private val LANG_BENGALI = Regex("""\b(bengali|ben|bangla)\b""")
-        private val LANG_MARATHI = Regex("""\b(marathi|mar)\b""")
-        private val LANG_PUNJABI = Regex("""\b(punjabi|pan)\b""")
+        private val LANG_MARATHI = Regex("""\bmarathi\b|[\[\(]mar[\]\)]|\bmar[+\-/]audio\b""")
+        private val LANG_PUNJABI = Regex("""\b(punjabi|panjabi)\b|[\[\(]pan[\]\)]""")
         private val LANG_GUJARATI = Regex("""\b(gujarati|guj)\b""")
         private val LANG_URDU = Regex("""\b(urdu|urd)\b""")
         private val DUAL_AUDIO = Regex("""\bdual(?:[\s-]?audio)?\b""")
@@ -660,6 +687,14 @@ data class Stream(
         private val LANG_ITALIAN = Regex("""\b(italian|ita)\b""")
         private val LANG_PORTUGUESE = Regex("""\b(portuguese|por|pt-br|ptbr)\b""")
         private val LANG_RUSSIAN = Regex("""\b(russian|rus)\b""")
+        private val LANG_TURKISH = Regex("""\b(turkish|tur)\b""")
+        private val LANG_ARABIC = Regex("""\b(arabic|ara)\b""")
+        private val LANG_CHINESE = Regex("""\b(chinese|mandarin|cantonese|zho|chi)\b""")
+        private val LANG_POLISH = Regex("""\b(polish|pol|lektor)\b""")
+        private val LANG_DUTCH = Regex("""\b(dutch|nld|dut)\b""")
+        private val LANG_THAI = Regex("""\b(thai|tha)\b""")
+        private val LANG_INDONESIAN = Regex("""\b(indonesian|ind)\b""")
+        private val LANG_VIETNAMESE = Regex("""\b(vietnamese|vie)\b""")
     }
 }
 
@@ -673,7 +708,8 @@ fun List<Stream>.availableAudioLanguages(): List<String> {
         "English", "Hindi", "Tamil", "Telugu", "Dual Audio", "Multi Audio",
         "Malayalam", "Kannada", "Marathi", "Bengali", "Punjabi", "Gujarati",
         "Urdu", "Japanese", "Korean", "Spanish", "French", "German",
-        "Italian", "Portuguese", "Russian"
+        "Italian", "Portuguese", "Russian", "Turkish", "Arabic", "Chinese",
+        "Polish", "Dutch", "Thai", "Indonesian", "Vietnamese"
     )
     return detected.sortedWith(compareBy({ val idx = priority.indexOf(it); if (idx >= 0) idx else 99 }, { it }))
 }

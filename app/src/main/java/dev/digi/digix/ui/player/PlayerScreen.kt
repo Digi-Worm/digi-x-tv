@@ -100,6 +100,8 @@ import dev.digi.digix.DigiXApp
 import dev.digi.digix.data.LanguageNames
 import dev.digi.digix.data.Stream
 import dev.digi.digix.data.TorrentEngine
+import dev.digi.digix.data.PlaybackSelector
+import dev.digi.digix.data.QualityTier
 import dev.digi.digix.data.audioCandidates
 import dev.digi.digix.data.availableAudioLanguages
 import dev.digi.digix.data.findBestForAudio
@@ -270,6 +272,7 @@ private data class TrackChoice(
     val selected: Boolean,
     val targetStream: Stream? = null,
     val targetLanguage: String? = null,
+    val targetTier: QualityTier? = null,
 )
 
 /**
@@ -292,6 +295,8 @@ fun PlayerScreen(
     loadingNextEpisode: Boolean = false,
     initialAudioLanguage: String? = null,
     onAudioLanguageChanged: ((String?) -> Unit)? = null,
+    initialQualityTier: QualityTier = QualityTier.AUTO,
+    onQualityTierChanged: ((QualityTier) -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
     onBack: (() -> Unit)? = null,
     onProgress: (Long) -> Unit,
@@ -306,7 +311,11 @@ fun PlayerScreen(
     val networkKbpsState = rememberUpdatedState(networkKbps)
 
     var currentStream by remember(stream) { mutableStateOf(stream) }
-    var isAutoAdaptive by remember { mutableStateOf(true) }
+    var preferredQualityTier by remember { mutableStateOf(initialQualityTier) }
+    var isAutoAdaptive by remember { mutableStateOf(initialQualityTier == QualityTier.AUTO) }
+    LaunchedEffect(preferredQualityTier) {
+        onQualityTierChanged?.invoke(preferredQualityTier)
+    }
     var savedPositionMs by remember { mutableStateOf(startPositionMs) }
     val failedStreamKeys = remember { mutableStateListOf<String>() }
     var hudNotification by remember { mutableStateOf<String?>(null) }
@@ -1075,47 +1084,93 @@ fun PlayerScreen(
             overlayVisible -> overlayVisible = false
         }
     }
+    // Progressive hold-to-scrub state: holding Left/Right on a TV remote ramps
+    // from 10s -> 20s -> 30s -> 60s so jumping across a 3-hour film is effortless.
+    var lastSeekKeyAt by remember { mutableStateOf(0L) }
+    var lastSeekDir by remember { mutableIntStateOf(0) }
+    var seekStreak by remember { mutableIntStateOf(0) }
+    fun smartSeek(direction: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (direction == lastSeekDir && now - lastSeekKeyAt < 450L) {
+            seekStreak = (seekStreak + 1).coerceAtMost(20)
+        } else {
+            seekStreak = 0
+        }
+        lastSeekDir = direction
+        lastSeekKeyAt = now
+        val stepMs = when {
+            seekStreak >= 10 -> 60_000L
+            seekStreak >= 5 -> 30_000L
+            seekStreak >= 2 -> 20_000L
+            else -> SEEK_STEP_MS
+        }
+        seekBy(exoPlayer, direction * stepMs)
+        val label = "${stepMs / 1000L}s"
+        hudNotification = if (direction < 0) "Rewind -$label" else "Forward +$label"
+    }
+
     val internalAudioTracks = remember(tracks) { trackChoices(tracks, C.TRACK_TYPE_AUDIO, "Audio") }
-    val availableAudios = remember(allStreams) { allStreams.availableAudioLanguages() }
+    val audioOptions = remember(allStreams, preferredQualityTier, networkKbps) {
+        PlaybackSelector.buildAudioOptions(allStreams, preferredQualityTier, networkKbps, strictFilter = true)
+    }
 
     val audioChoices = remember(
         internalAudioTracks,
-        availableAudios,
+        audioOptions,
         currentStream,
         preferredAudioLanguage,
         selectedAudioLang,
-        allStreams,
-        networkKbps,
+        preferredQualityTier,
     ) {
         val list = mutableListOf<TrackChoice>()
 
-        // 1. Source-level languages: "play this language from the best source
-        // that actually advertises it". findBestForAudio is strict now, so a
-        // language chip can never silently land on a different language.
-        availableAudios.forEachIndexed { idx, lang ->
-            val best = allStreams.findBestForAudio(lang, networkKbps) ?: return@forEachIndexed
+        // 1. Embedded tracks from the currently playing container first:
+        // instant, zero-rebuffering switching and 100% verified by Media3.
+        internalAudioTracks.forEach { t ->
+            list += t.copy(
+                detail = listOfNotNull(
+                    if (t.selected) "Playing now" else "Embedded track · instant switch",
+                    t.detail,
+                ).joinToString(" · "),
+            )
+        }
+
+        // 2. Cross-filtered source-level languages from healthy, playable
+        // streams only. Shows truthfully whether each language exists inside
+        // the active quality tier or requires switching tiers.
+        audioOptions.forEachIndexed { idx, opt ->
+            val lang = opt.language
+            val best = opt.stream
             val isCurrentStream = best.sameSource(currentStream)
             val targetCanonical = LanguageNames.canonical(lang) ?: lang
-            // Mark the chip selected from the track that is actually playing,
-            // not from the language we merely asked for. The old code could
-            // highlight "Hindi" while the Telugu track was still audible.
             val actualMatches = selectedAudioLang?.equals(targetCanonical, ignoreCase = true) == true
+            // Skip duplicate source row if an embedded track with this exact
+            // language is already playing or selectable instantaneously.
+            val coveredByEmbedded = internalAudioTracks.any {
+                it.targetLanguage?.equals(targetCanonical, ignoreCase = true) == true
+            }
+            if (coveredByEmbedded && (isCurrentStream || !opt.matchesSelectedTier)) {
+                return@forEachIndexed
+            }
+
             val isSelected = if (selectedAudioLang != null) {
-                actualMatches
+                actualMatches && !coveredByEmbedded
             } else {
                 preferredAudioLanguage?.equals(lang, ignoreCase = true) == true ||
                     (preferredAudioLanguage == null && isCurrentStream)
             }
-            val q = best.qualityLabel.ifEmpty { "HD" }
+            val tierNote = when {
+                actualMatches -> "Playing now"
+                !opt.matchesSelectedTier -> opt.note ?: "Switches to ${opt.qualityLabel}"
+                preferredQualityTier == QualityTier.AUTO -> "Auto · ${opt.qualityLabel}"
+                else -> "Available in ${opt.qualityLabel}"
+            }
             val detailParts = listOfNotNull(
-                when {
-                    actualMatches -> "Playing now"
-                    isCurrentStream -> "Current source"
-                    else -> "Best source for this language"
-                },
-                q,
+                tierNote,
+                best.audioLabel?.let { lbl -> best.channelLabel?.let { "$lbl $it" } ?: lbl },
                 best.sizeLabel,
-                if (best.seeders > 0) "${best.seeders} seeds" else null,
+                if (best.isHttpStream || best.isCached) "Instant"
+                else if (best.seeders > 0) "${best.seeders} seeds" else null,
             )
             list += TrackChoice(
                 label = lang,
@@ -1126,19 +1181,6 @@ fun PlayerScreen(
                 targetStream = best,
                 targetLanguage = lang,
             )
-        }
-
-        // 2. Embedded tracks from the currently playing container. Show them
-        // when the file is multi-audio, when there are no source-level tags, or
-        // when a track exposes a language the release metadata did not mention
-        // (the exact case behind "select Hindi, stays Telugu": the only Hindi
-        // track exists inside a file titled Telugu).
-        val appending = internalAudioTracks.size > 1 || list.isEmpty() ||
-            internalAudioTracks.any { t ->
-                t.targetLanguage?.let { ln -> availableAudios.none { it.equals(ln, true) } } ?: true
-            }
-        if (appending) {
-            list += internalAudioTracks
         }
         list
     }
@@ -1158,47 +1200,107 @@ fun PlayerScreen(
         ) + trackChoices(tracks, C.TRACK_TYPE_TEXT, "Subtitle")
     }
 
-    // Quality order follows the measured connection and, when the viewer chose
-    // an audio language, only lists sources that keep that language available.
-    val qualityCandidates = remember(allStreams, currentStream, networkKbps, preferredAudioLanguage) {
+    // Strictly filtered Netflix-style quality tiers (only tiers carrying the active audio language),
+    // plus a small set of specific releases inside the active tier for power users.
+    val qualityOptions = remember(allStreams, currentStream, networkKbps, preferredAudioLanguage) {
         if (allStreams.isNotEmpty()) {
-            val ranked = allStreams.rankForPlayback(networkKbps)
-            val language = preferredAudioLanguage
-            val kept = if (language == null) ranked else ranked.filter { it.hasAudio(language) }
-            kept.ifEmpty { ranked }
+            PlaybackSelector.buildQualityOptions(allStreams, preferredAudioLanguage, networkKbps, strictFilter = true)
+        } else {
+            emptyList()
+        }
+    }
+    val specificSources = remember(allStreams, currentStream, preferredQualityTier, preferredAudioLanguage, networkKbps) {
+        if (allStreams.isNotEmpty()) {
+            PlaybackSelector.candidatesFor(
+                allStreams = allStreams,
+                tier = preferredQualityTier,
+                audioLanguage = preferredAudioLanguage,
+                networkKbps = networkKbps,
+                limit = 6,
+            )
         } else {
             listOf(currentStream)
         }
     }
-    val autoBest = qualityCandidates.firstOrNull()
+    val autoBest = remember(qualityOptions, specificSources) {
+        qualityOptions.firstOrNull { it.tier == QualityTier.AUTO }?.stream ?: specificSources.firstOrNull()
+    }
 
-    val qualityChoices = remember(qualityCandidates, currentStream, isAutoAdaptive, networkProfile) {
+    val qualityChoices = remember(
+        qualityOptions,
+        specificSources,
+        currentStream,
+        preferredQualityTier,
+        isAutoAdaptive,
+        networkProfile,
+        preferredAudioLanguage,
+    ) {
         val list = mutableListOf<TrackChoice>()
-        val bestLabel = autoBest?.qualityLabel?.takeIf { it.isNotBlank() } ?: "best source"
-        list += TrackChoice(
-            label = "Auto (Adaptive)",
-            detail = "Recommended · $bestLabel fits your ${networkProfile.label()} connection",
-            group = null,
-            index = 0,
-            selected = isAutoAdaptive,
-        )
-        qualityCandidates.forEachIndexed { idx, s ->
-            val q = s.qualityLabel.ifEmpty { "HD" }
-            val need = s.estimatedBitrateKbps / 1000f
-            val detailParts = listOfNotNull(
-                "${"%.0f".format(need)} Mbps needed",
-                s.sizeLabel,
-                if (s.seeders > 0) "${s.seeders} seeds" else null,
-                s.name?.take(30) ?: s.title?.substringBefore("\n")?.take(30),
-            )
-            val isThisSelected = !isAutoAdaptive && s.sameSource(currentStream)
+        qualityOptions.forEachIndexed { idx, opt ->
+            val s = opt.stream
+            val isTierSelected = if (opt.tier == QualityTier.AUTO) isAutoAdaptive
+            else !isAutoAdaptive && preferredQualityTier == opt.tier
+            val label = when {
+                opt.tier == QualityTier.AUTO -> "Auto (Adaptive)"
+                !opt.audioAvailable && !preferredAudioLanguage.isNullOrBlank() ->
+                    "${opt.tier.label} · No $preferredAudioLanguage"
+                else -> opt.tier.label
+            }
+            val need = s?.let { "${"%.0f".format(it.estimatedBitrateKbps / 1000f)} Mbps" }
+            val audioBadge = s?.audioLabel?.let { lbl -> s.channelLabel?.let { "$lbl $it" } ?: lbl }
+            val seedBadge = s?.let {
+                if (it.isHttpStream || it.isCached) "Instant"
+                else if (it.seeders > 0) "${it.seeders} seeds" else null
+            }
+            val detailParts = if (opt.tier == QualityTier.AUTO) {
+                listOfNotNull(
+                    "Recommended · ${s?.qualityLabel?.ifEmpty { "HD" } ?: "best"} for ${networkProfile.label()}",
+                    if (!opt.audioAvailable && !preferredAudioLanguage.isNullOrBlank()) "No $preferredAudioLanguage" else audioBadge,
+                    seedBadge,
+                )
+            } else {
+                listOfNotNull(
+                    if (!opt.audioAvailable && !preferredAudioLanguage.isNullOrBlank()) "Other audio only" else opt.note,
+                    need,
+                    audioBadge,
+                    s?.sizeLabel,
+                    seedBadge,
+                )
+            }
             list += TrackChoice(
-                label = "$q ${if (idx == 0) "(Best)" else ""}",
-                detail = detailParts.joinToString(" · ").takeIf { it.isNotBlank() },
+                label = label,
+                detail = detailParts.joinToString(" · "),
                 group = null,
-                index = idx + 1,
-                selected = isThisSelected,
+                index = idx,
+                selected = isTierSelected,
+                targetStream = s,
+                targetTier = opt.tier,
             )
+        }
+
+        // Power-user section: individual distinct releases in the current tier
+        if (specificSources.size > 1) {
+            specificSources.forEachIndexed { idx, s ->
+                val q = s.qualityLabel.ifEmpty { "HD" }
+                val need = s.estimatedBitrateKbps / 1000f
+                val detailParts = listOfNotNull(
+                    "${"%.0f".format(need)} Mbps",
+                    s.audioLabel,
+                    s.sizeLabel,
+                    if (s.isHttpStream || s.isCached) "Instant"
+                    else if (s.seeders > 0) "${s.seeders} seeds" else null,
+                    s.name?.take(28) ?: s.title?.substringBefore("\n")?.take(28),
+                )
+                list += TrackChoice(
+                    label = "Source ${idx + 1} · $q",
+                    detail = detailParts.joinToString(" · ").takeIf { it.isNotBlank() },
+                    group = null,
+                    index = list.size,
+                    selected = !isAutoAdaptive && s.sameSource(currentStream),
+                    targetStream = s,
+                    targetTier = QualityTier.fromResolution(s.resolution),
+                )
+            }
         }
         list
     }
@@ -1300,8 +1402,15 @@ fun PlayerScreen(
         savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
         hasStartedPlaying = false
         val q = target.qualityLabel.ifEmpty { "HD" }
-        val seeds = if (target.seeders > 0) " · ${target.seeders} seeds" else ""
-        hudNotification = "Switching to $pretty audio · $q$seeds"
+        val targetTier = QualityTier.fromResolution(target.resolution)
+        val switchedTier = preferredQualityTier != QualityTier.AUTO && targetTier != preferredQualityTier
+        val seeds = if (target.isHttpStream || target.isCached) " · Instant"
+        else if (target.seeders > 0) " · ${target.seeders} seeds" else ""
+        hudNotification = if (switchedTier) {
+            "Switched to ${targetTier.shortLabel} for $pretty audio$seeds"
+        } else {
+            "Switching to $pretty audio · $q$seeds"
+        }
         currentStream = target
     }
 
@@ -1321,7 +1430,12 @@ fun PlayerScreen(
     }
 
     fun chooseQuality(index: Int) {
-        if (index == 0) {
+        val choice = qualityChoices.getOrNull(index) ?: return
+        val tier = choice.targetTier ?: QualityTier.AUTO
+        val chosen = choice.targetStream
+
+        if (tier == QualityTier.AUTO) {
+            preferredQualityTier = QualityTier.AUTO
             isAutoAdaptive = true
             autoDowngraded = false
             autoSwitches = 0
@@ -1329,29 +1443,46 @@ fun PlayerScreen(
             if (best != null && !best.sameSource(currentStream)) {
                 savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
                 hasStartedPlaying = false
-                hudNotification = "Quality: Auto · ${best.qualityLabel.ifEmpty { "best source" }} for ${networkProfile.label()}"
+                hudNotification = "Quality: Auto · ${best.qualityLabel.ifEmpty { "best" }} for ${networkProfile.label()}"
                 currentStream = best
             } else {
                 hudNotification = "Quality: Auto (Adaptive)"
             }
-        } else {
-            val chosen = qualityCandidates.getOrNull(index - 1)
-            if (chosen != null) {
-                isAutoAdaptive = false
-                autoDowngraded = true
-                autoSwitches = 0
-                if (chosen.sameSource(currentStream)) {
-                    hudNotification = "Quality locked to ${chosen.qualityLabel.ifEmpty { "current source" }}"
-                    return
-                }
-                savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
-                hasStartedPlaying = false
-                val q = chosen.qualityLabel.ifEmpty { "selected source" }
-                val seeds = if (chosen.seeders > 0) " · ${chosen.seeders} seeds" else ""
-                hudNotification = "Switching quality to $q$seeds"
-                currentStream = chosen
-            }
+            return
         }
+
+        if (chosen == null) return
+        preferredQualityTier = tier
+        isAutoAdaptive = false
+        autoDowngraded = true
+        autoSwitches = 0
+
+        // Check honestly whether the chosen tier preserves the viewer's audio language.
+        val lang = preferredAudioLanguage
+        val lostAudio = !lang.isNullOrBlank() && !lang.equals("Auto", true) && !chosen.hasAudio(lang)
+        if (lostAudio) {
+            preferredAudioLanguage = null
+        }
+
+        if (chosen.sameSource(currentStream)) {
+            hudNotification = if (lostAudio) {
+                "${tier.label} · $lang not available in this quality"
+            } else {
+                "Quality locked to ${tier.label}"
+            }
+            return
+        }
+
+        savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+        hasStartedPlaying = false
+        val seeds = if (chosen.isHttpStream || chosen.isCached) " · Instant"
+        else if (chosen.seeders > 0) " · ${chosen.seeders} seeds" else ""
+        hudNotification = if (lostAudio) {
+            "${tier.label} · $lang unavailable in this quality$seeds"
+        } else {
+            "Switching to ${tier.label}$seeds"
+        }
+        currentStream = chosen
     }
 
     fun activateControl(control: Control) {
@@ -1526,8 +1657,7 @@ fun PlayerScreen(
                                 val pos = visibleControls.indexOf(focusedControl).coerceAtLeast(0)
                                 focusedControl = visibleControls[(pos - 1).coerceAtLeast(0)]
                             } else {
-                                // Seek backward
-                                seekBy(exoPlayer, -SEEK_STEP_MS)
+                                smartSeek(-1)
                             }
                             true
                         }
@@ -1537,8 +1667,7 @@ fun PlayerScreen(
                                 val pos = visibleControls.indexOf(focusedControl).coerceAtLeast(0)
                                 focusedControl = visibleControls[(pos + 1).coerceAtMost(visibleControls.lastIndex)]
                             } else {
-                                // Seek forward
-                                seekBy(exoPlayer, SEEK_STEP_MS)
+                                smartSeek(1)
                             }
                             true
                         }
@@ -1552,9 +1681,20 @@ fun PlayerScreen(
                             }
                             true
                         }
-                        Key.MediaPlayPause -> { activateControl(Control.PlayPause); true }
-                        Key.MediaRewind, Key.MediaStepBackward -> { seekBy(exoPlayer, -SEEK_STEP_MS); true }
-                        Key.MediaFastForward, Key.MediaStepForward -> { seekBy(exoPlayer, SEEK_STEP_MS); true }
+                        Key.MediaPlayPause, Key.Spacebar -> { activateControl(Control.PlayPause); true }
+                        Key.MediaPlay -> {
+                            if (exoPlayer.playbackState == Player.STATE_IDLE) exoPlayer.prepare()
+                            exoPlayer.play()
+                            true
+                        }
+                        Key.MediaPause -> { exoPlayer.pause(); true }
+                        Key.MediaStop -> {
+                            onProgressState.value(exoPlayer.currentPosition.coerceAtLeast(maxPositionMs))
+                            onBackState.value?.invoke()
+                            true
+                        }
+                        Key.MediaRewind, Key.MediaStepBackward -> { smartSeek(-1); true }
+                        Key.MediaFastForward, Key.MediaStepForward -> { smartSeek(1); true }
                         Key.MediaNext -> {
                             if (hasNextEpisode) {
                                 activateControl(Control.Next)
@@ -1959,6 +2099,21 @@ fun PlayerScreen(
                 },
                 items = panelItems(),
                 selectedIndex = panelIndex,
+                onSelect = { idx ->
+                    panelIndex = idx
+                    when (panel) {
+                        Panel.Audio -> chooseAudio(idx)
+                        Panel.Subtitles -> chooseSubtitle(idx)
+                        Panel.Quality -> chooseQuality(idx)
+                        Panel.Speed -> {
+                            val s = SPEEDS.getOrNull(idx) ?: 1f
+                            exoPlayer.setPlaybackSpeed(s)
+                            speed = s
+                        }
+                        Panel.None -> Unit
+                    }
+                    panel = Panel.None
+                },
             )
         }
 
@@ -2313,6 +2468,7 @@ private fun OptionsPanel(
     title: String,
     items: List<TrackChoice>,
     selectedIndex: Int,
+    onSelect: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -2331,6 +2487,7 @@ private fun OptionsPanel(
             .fillMaxWidth(0.92f)
             .clip(RoundedCornerShape(m.d(18.dp)))
             .background(Color(0xF5141414))
+            .border(m.d(1.dp), Color.White.copy(alpha = 0.12f), RoundedCornerShape(m.d(18.dp)))
             .padding(vertical = m.d(16.dp)),
     ) {
         Text(
@@ -2353,22 +2510,23 @@ private fun OptionsPanel(
             state = listState,
             modifier = Modifier.heightIn(max = m.d(420.dp)),
         ) {
-            itemsIndexed(items) { index, item ->
-                val selected = index == selectedIndex
-                val rowModifier = if (selected) {
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = m.d(11.dp), vertical = m.d(3.dp))
-                        .clip(RoundedCornerShape(m.d(11.dp)))
-                        .background(Brush.horizontalGradient(listOf(Color(0x2EFFFFFF), Color(0x14FFFFFF))))
-                        .padding(horizontal = m.d(13.dp), vertical = m.d(9.dp))
-                } else {
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = m.d(11.dp), vertical = m.d(3.dp))
-                        .clip(RoundedCornerShape(m.d(11.dp)))
-                        .padding(horizontal = m.d(13.dp), vertical = m.d(9.dp))
-                }
+            itemsIndexed(items, key = { idx, item -> "$idx-${item.label}" }) { index, item ->
+                val cursorHere = index == selectedIndex
+                val rowModifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = m.d(11.dp), vertical = m.d(3.dp))
+                    .clip(RoundedCornerShape(m.d(11.dp)))
+                    .then(
+                        if (cursorHere) {
+                            Modifier
+                                .background(Brush.horizontalGradient(listOf(Color(0x38FFFFFF), Color(0x1CFFFFFF))))
+                                .border(m.d(1.dp), Color.White.copy(alpha = 0.55f), RoundedCornerShape(m.d(11.dp)))
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable { onSelect(index) }
+                    .padding(horizontal = m.d(13.dp), vertical = m.d(9.dp))
 
                 Row(
                     modifier = rowModifier,
@@ -2377,18 +2535,31 @@ private fun OptionsPanel(
                     Column(Modifier.weight(1f)) {
                         Text(
                             item.label,
-                            color = if (selected) Color.White else Color(0xFFDDDDDD),
+                            color = if (cursorHere || item.selected) Color.White else Color(0xFFCCCCCC),
                             fontSize = m.f(13f),
-                            fontWeight = if (selected || item.selected) FontWeight.Bold else FontWeight.Normal,
+                            fontWeight = if (cursorHere || item.selected) FontWeight.Bold else FontWeight.Normal,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         item.detail?.let {
-                            Text(it, color = if (selected) Color(0xFFCCCCCC) else Muted, fontSize = m.f(10.5f), maxLines = 1)
+                            Text(
+                                it,
+                                color = if (cursorHere) Color(0xFFDADADA) else Muted,
+                                fontSize = m.f(10.5f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                    if (item.selected || selected) {
-                        Icon(Icons.Filled.Check, contentDescription = "Selected", tint = BrandAccent, modifier = Modifier.size(m.d(13.dp)))
+                    // Checkmark shows strictly on the active selection, not the cursor row.
+                    if (item.selected) {
+                        Spacer(Modifier.width(m.d(8.dp)))
+                        Icon(
+                            Icons.Filled.Check,
+                            contentDescription = "Active",
+                            tint = BrandAccent,
+                            modifier = Modifier.size(m.d(15.dp)),
+                        )
                     }
                 }
             }

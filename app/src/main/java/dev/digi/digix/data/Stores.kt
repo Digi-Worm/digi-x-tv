@@ -80,6 +80,8 @@ class LibraryStore(private val context: Context) {
     private val LIB_KEY = stringPreferencesKey("library")
     private val PROGRESS_KEY = stringPreferencesKey("progress")
     private val AUTO_PLAY_NEXT_KEY = booleanPreferencesKey("auto_play_next")
+    private val PREFERRED_QUALITY_KEY = stringPreferencesKey("preferred_quality")
+    private val PREFERRED_AUDIO_KEY = stringPreferencesKey("preferred_audio")
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val metaList = ListSerializer(Meta.serializer())
     private val progressMap = MapSerializer(String.serializer(), Long.serializer())
@@ -123,5 +125,21 @@ class LibraryStore(private val context: Context) {
 
     suspend fun setAutoPlayNext(enabled: Boolean) {
         context.libraryData.edit { it[AUTO_PLAY_NEXT_KEY] = enabled }
+    }
+
+    /** Netflix-style default video quality tier ("auto", "4k", "1080p", "720p", "480p"). */
+    fun preferredQuality(): Flow<QualityTier> =
+        context.libraryData.data.map { QualityTier.fromPref(it[PREFERRED_QUALITY_KEY]) }
+
+    suspend fun setPreferredQuality(tier: QualityTier) {
+        context.libraryData.edit { it[PREFERRED_QUALITY_KEY] = tier.id }
+    }
+
+    /** Netflix-style default audio language ("Auto" or canonical name like "Hindi"). */
+    fun preferredAudioLanguage(): Flow<String> =
+        context.libraryData.data.map { it[PREFERRED_AUDIO_KEY]?.takeIf { s -> s.isNotBlank() } ?: "Auto" }
+
+    suspend fun setPreferredAudioLanguage(language: String) {
+        context.libraryData.edit { it[PREFERRED_AUDIO_KEY] = language.ifBlank { "Auto" } }
     }
 }
